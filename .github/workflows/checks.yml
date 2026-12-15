@@ -2,7 +2,7 @@ name: Penro Loop checks
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,13 +12,16 @@ permissions:
 
 jobs:
   verify:
+    # A branch push already covers same-repository contributions.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     name: Build, test and verify offline
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          # The publication audit also inspects Git history.
+          # Audit the submitted history, without GitHub's temporary test merge.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7.2.0
