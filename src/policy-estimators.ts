@@ -5,10 +5,13 @@
  * and strict [min, max] anti-oscillation clamps away from economic decision logic.
  */
 
+import { DEFAULT_ACTIVE_WORK_HYSTERESIS, resolvePreset, type PresetInput } from './presets.ts';
+
 export type CompactionObservation = {
   kind: 'append' | 'fold' | 'delete';
   pool?: 'done' | 'active' | 'fold';
   removedTokens: number;
+  removedSummaryTokens?: number;
   summaryTokens: number;
   /** Optional API output_tokens (includes reasoning tokens when available). */
   compactionOutputTokens?: number;
@@ -25,6 +28,7 @@ export const POLICY_PRIORS = {
   TAU_MAX: 40, // upper bound on reuse horizon (prevents outlier lockup)
   TAU_MAX_STEP_DELTA: 8, // max single-update step change in tau (anti-oscillation damping)
   EWMA_TAU_ALPHA: 0.25, // smooth online adaptation rate for tau
+  ARCHIVE_FEEDBACK_DECAY: 0.9,
   ARCHIVE_MISS_BOOST: 1.35, // upward tau nudge when model reads back a compressed archive entry
 
   INIT_STEP_DELTAS: [480, 915, 1584, 2024] as readonly number[], // measured p50/p75/p90/p95 step sizes
@@ -53,7 +57,7 @@ export const POLICY_PRIORS = {
   EWMA_RATIO_ALPHA: 0.3, // online adaptation rate for compaction output/ratios
 
   // --- [Exact Price Accounting] ---
-  ACTIVE_SKI_RENTAL_MULT: 2, // mid-stage cost multiplier (paired with forward-payoff sliver filter)
+  ACTIVE_SKI_RENTAL_MULT: DEFAULT_ACTIVE_WORK_HYSTERESIS, // mid-stage cost multiplier (paired with forward-payoff sliver filter)
   DEFAULT_CLIFF_MULT: 2, // default pricing-cliff multiplier (2x above cliff)
   ROUNDTRIP_IN_TOKENS: 400, // tool-call input overhead for one re-read round trip
   ROUNDTRIP_OUT_TOKENS: 350, // tool-call output+reasoning overhead (measured median 262-611 across Coding/Conversation)
@@ -90,6 +94,40 @@ export class SessionEstimators {
   private doneCompactions = 0;
   private archiveMisses = 0;
 
+  private readonly paper: boolean;
+  private readonly experimental: boolean;
+  private missedThisTurn = false;
+  private mixedRatio: number = POLICY_PRIORS.INIT_FOLD_RATIO;
+  private carrySteps = 10;
+  private intervalSteps = 0;
+  private offloadDiscounts = 0;
+
+  constructor(preset?: PresetInput) {
+    const resolved = resolvePreset(preset);
+    this.paper = resolved === 'paper-v1';
+    this.experimental = resolved === 'experimental';
+  }
+
+  getCarrySteps() {
+    return Math.round(this.experimental ? this.carrySteps : this.tau);
+  }
+
+  // Each offload contributes one trial. A late success changes its outcome in place.
+  registerOffload() {
+    if (!this.experimental) return;
+    this.observeOffload(false);
+    return this.offloadDiscounts;
+  }
+  registerReread(registeredAt = this.offloadDiscounts) {
+    if (!this.experimental) return;
+    // Transfer only the original trial's remaining weight after intervening discounts.
+    const cap = POLICY_PRIORS.OFFLOAD_MAX_EFFECTIVE_N;
+    if (!Number.isFinite(registeredAt) || registeredAt > this.offloadDiscounts) return;
+    const weight = Math.min(this.offloadBeta, ((cap - 1) / cap) ** (this.offloadDiscounts - registeredAt));
+    this.offloadBeta -= weight;
+    this.offloadAlpha += weight;
+  }
+
   getTau(): number {
     return this.tau;
   }
@@ -106,6 +144,7 @@ export class SessionEstimators {
     return this.ewmaFoldRatio;
   }
   getDoneMissRate(): number {
+    if (this.experimental) return Math.min(3.0, this.archiveMisses / Math.max(1, this.doneCompactions));
     return this.archiveMisses === 0
       ? 0
       : Math.min(3.0, this.archiveMisses / Math.min(4, Math.max(1, this.doneCompactions)));
@@ -120,9 +159,22 @@ export class SessionEstimators {
 
   onUserTurn(): void {
     this.stageCalls = 0;
+    if (this.experimental) {
+      if (!this.missedThisTurn)
+        this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
+      this.decayFeedback();
+    }
+    this.missedThisTurn = false;
+  }
+
+  private decayFeedback() {
+    // Half-life of about seven turns or completed-work compactions.
+    this.archiveMisses *= POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
+    this.doneCompactions *= POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
   }
 
   observeStep(latestTokens: number, readHardCap: number): void {
+    this.intervalSteps++;
     this.stageCalls += 1;
     if (this.prevLatest !== undefined) {
       const delta = latestTokens - this.prevLatest;
@@ -136,8 +188,12 @@ export class SessionEstimators {
   }
 
   /** Online adaptation of reuse horizon tau with Winsorization, rate damping, and [TAU_MIN, TAU_MAX] clamp. */
-  observeReuse(distanceSteps: number, isArchiveMiss = false): void {
-    if (isArchiveMiss) this.archiveMisses++;
+  observeReuse(distanceSteps: number, isArchiveMiss = false): false | void {
+    if (isArchiveMiss) {
+      if (this.experimental && this.missedThisTurn) return false;
+      this.missedThisTurn = true;
+      this.archiveMisses++;
+    }
     if (distanceSteps <= 0) return;
     const stageBounded =
       !isArchiveMiss && this.stageCalls > 0 ? Math.min(distanceSteps, this.stageCalls) : distanceSteps;
@@ -169,6 +225,7 @@ export class SessionEstimators {
     const total = this.offloadAlpha + this.offloadBeta;
     if (total + 1 > POLICY_PRIORS.OFFLOAD_MAX_EFFECTIVE_N) {
       const scale = (POLICY_PRIORS.OFFLOAD_MAX_EFFECTIVE_N - 1) / total;
+      if (this.experimental) this.offloadDiscounts++;
       this.offloadAlpha *= scale;
       this.offloadBeta *= scale;
     }
@@ -178,13 +235,19 @@ export class SessionEstimators {
 
   /** Updates compaction output & ratios; ignores pure-delete (summaryTokens=0) so ratios never collapse to 0. */
   observeCompaction(obs: CompactionObservation): void {
+    if (this.experimental && this.intervalSteps > 0) {
+      this.carrySteps = 0.7 * this.carrySteps + 0.3 * Math.min(128, this.intervalSteps);
+      this.intervalSteps = 0;
+    }
     if (
       (obs.removedTokens !== 0 || obs.summaryTokens !== 0) &&
       (obs.pool === 'done' || (obs.kind === 'append' && !obs.pool))
-    )
+    ) {
+      if (this.experimental) this.decayFeedback();
       this.doneCompactions++;
+    }
     const outTok = obs.compactionOutputTokens ?? obs.summaryTokens;
-    if (obs.kind !== 'delete' && outTok > 0) {
+    if (obs.kind !== 'delete' && outTok > 0 && !(!this.paper && obs.kind === 'fold')) {
       const clampedOut = clamp(outTok, POLICY_PRIORS.COMPACT_OUT_MIN, POLICY_PRIORS.COMPACT_OUT_MAX);
       this.ewmaCompactOut = clamp(
         POLICY_PRIORS.EWMA_RATIO_ALPHA * clampedOut +
@@ -196,12 +259,23 @@ export class SessionEstimators {
     if (obs.kind !== 'delete' && obs.removedTokens > 0 && obs.summaryTokens > 0) {
       const ratio = obs.summaryTokens / obs.removedTokens;
       if (obs.kind === 'fold') {
-        const clamped = clamp(ratio, POLICY_PRIORS.FOLD_RATIO_MIN, POLICY_PRIORS.FOLD_RATIO_MAX);
+        // Attribute only output beyond the raw-work prediction to a piggyback fold.
+        // Hosts without component counts can still distinguish mixed work by pool.
+        const mixed = obs.pool === 'active' || obs.pool === 'done';
+        const summaries = obs.removedSummaryTokens ?? (mixed ? obs.removedTokens / 2 : obs.removedTokens);
+        if (!this.paper && summaries > 0 && summaries < obs.removedTokens) {
+          const incremental = obs.summaryTokens - this.expectedSummaryOut(obs.removedTokens - summaries);
+          const alpha = POLICY_PRIORS.EWMA_RATIO_ALPHA;
+          this.mixedRatio += alpha * (clamp(incremental / summaries, 0, 2) - this.mixedRatio);
+          return;
+        }
+        const upper = !this.paper ? 2 : POLICY_PRIORS.FOLD_RATIO_MAX;
+        const clamped = clamp(ratio, POLICY_PRIORS.FOLD_RATIO_MIN, upper);
         this.ewmaFoldRatio = clamp(
           POLICY_PRIORS.EWMA_RATIO_ALPHA * clamped +
             (1 - POLICY_PRIORS.EWMA_RATIO_ALPHA) * this.ewmaFoldRatio,
           POLICY_PRIORS.FOLD_RATIO_MIN,
-          POLICY_PRIORS.FOLD_RATIO_MAX,
+          upper,
         );
       } else {
         const clamped = clamp(ratio, POLICY_PRIORS.SUMMARY_RATIO_MIN, POLICY_PRIORS.SUMMARY_RATIO_MAX);
@@ -240,7 +314,8 @@ export class SessionEstimators {
     return Math.min(POLICY_PRIORS.COMPACT_OUT_MAX, Math.round(removedTokens * this.ewmaSummaryRatio));
   }
 
-  expectedFoldOut(summaryTokens: number): number {
-    return Math.min(POLICY_PRIORS.FOLD_OUTPUT_CAP, Math.round(summaryTokens * this.ewmaFoldRatio));
+  expectedFoldOut(summaryTokens: number, mixed = false): number {
+    const ratio = mixed && !this.paper ? this.mixedRatio : this.ewmaFoldRatio;
+    return Math.min(POLICY_PRIORS.FOLD_OUTPUT_CAP, Math.round(summaryTokens * ratio));
   }
 }

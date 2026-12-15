@@ -1,6 +1,6 @@
 import type { Runtime } from './runtime.ts';
 const views = new WeakMap<Runtime, ViewState>();
-import { appendFileSync, existsSync, readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { estimateNodeTokens } from './measure.ts';
 import { boundaries } from './lookup.ts';
@@ -26,6 +26,7 @@ export function refreshOrganization(core: Runtime): Original[] {
     file = join(root, 'history.txt');
   let state = views.get(core);
   if (!state) {
+    if (existsSync(file)) chmodSync(file, 0o600);
     const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
     const lines = text ? text.split('\n').slice(0, -1) : [];
     const records: Original[] = [];
@@ -77,7 +78,7 @@ export function refreshOrganization(core: Runtime): Original[] {
     state.lines += count + 1;
     state.seen.add(event.key);
   }
-  if (additions.length) appendFileSync(file, additions.join(''));
+  if (additions.length) appendFileSync(file, additions.join(''), { mode: 0o600 });
   state.offset = size;
   views.set(core, state);
   return state.records;

@@ -10,6 +10,7 @@
 import { POLICY_PRIORS, SessionEstimators } from './policy-estimators.ts';
 export { POLICY_PRIORS, SessionEstimators } from './policy-estimators.ts';
 
+import { policySettings, type PolicyOptions, type RentCost } from './presets.ts';
 import type { PriceRates } from './policy-types.ts';
 export type { PriceRates } from './policy-types.ts';
 
@@ -20,7 +21,7 @@ export type PolicyNode = {
   complete: boolean;
 };
 
-export type PolicyConfig = {
+export type PolicyConfig = PolicyOptions & {
   usableWindow: number;
   cliff?: number;
   cliffMultiplier?: number;
@@ -35,6 +36,7 @@ export type CompactionEvent = {
   removedTokens: number;
   summaryTokens: number;
   removedSummaryCount: number;
+  removedSummaryTokens?: number;
   compactionOutputTokens?: number;
 };
 
@@ -238,10 +240,12 @@ export function inventoryContext(nodes: readonly PolicyNode[]): ContextInventory
 
 export class PolicyController {
   private cfg: PolicyConfig;
-  private est = new SessionEstimators();
+  private est: SessionEstimators;
+  private settings: ReturnType<typeof policySettings>;
   private rentDone = 0;
   private rentActive = 0;
   private rentSummary = 0;
+  private rentMixed = 0;
   private justCompacted = false;
   private lastUrgentHeadroom?: number;
   private lastCliffHeadroom?: number;
@@ -252,9 +256,18 @@ export class PolicyController {
 
   constructor(cfg: PolicyConfig) {
     this.cfg = cfg;
+    this.settings = policySettings(cfg);
+    this.est = new SessionEstimators(this.settings.preset);
   }
 
+  getCarrySteps() { return this.est.getCarrySteps(); }
+  registerOffload() { return this.est.registerOffload(); }
+  registerReread(registeredAt?: number) { this.est.registerReread(registeredAt); }
+
   updateConfig(cfg: PolicyConfig): void {
+    const settings = policySettings({ ...cfg, preset: cfg.preset ?? this.settings.preset });
+    if (settings.preset !== this.settings.preset) throw Error('Create a new controller to switch presets');
+    this.settings = settings;
     if (cfg.usableWindow !== this.cfg.usableWindow) this.lastUrgentHeadroom = undefined;
     if (cfg.cliff !== this.cfg.cliff) this.lastCliffHeadroom = undefined;
     this.cfg = cfg;
@@ -289,8 +302,8 @@ export class PolicyController {
     this.lastCliffHeadroom = undefined;
   }
 
-  onReuseObserved(distanceSteps: number, isArchiveMiss = false): void {
-    this.est.observeReuse(distanceSteps, isArchiveMiss);
+  onReuseObserved(distanceSteps: number, isArchiveMiss = false) {
+    return this.est.observeReuse(distanceSteps, isArchiveMiss);
   }
 
   onOffloadOutcome(reread: boolean): void {
@@ -302,8 +315,9 @@ export class PolicyController {
     const reset =
       ev.kind === 'native' || (ev.kind === 'append' && ev.removedTokens === 0 && ev.summaryTokens === 0);
     if (ev.kind !== 'native') this.est.observeCompaction(ev);
+    else this.est.observeCompaction({ kind: 'append', removedTokens: 0, summaryTokens: 0 });
     if (reset || ev.removedSummaryCount > 0 || ev.kind === 'fold' || ev.pool === 'fold') {
-      this.rentSummary = 0;
+      this.rentSummary = this.rentMixed = 0;
       this.foldAuthorized = false;
       this.foldOnlyLatch = false;
     }
@@ -375,13 +389,31 @@ export class PolicyController {
     const doneAndOlderTokens = inv.completedTokens + activeOlderTokens;
     const netDoneAndOlder = Math.max(0, doneAndOlderTokens - this.est.expectedSummaryOut(doneAndOlderTokens));
     const foldOut = this.est.expectedFoldOut(inv.summaryTokens);
-    const netFold = Math.max(0, inv.summaryTokens - foldOut);
+    const { preset, lambda, rentCost } = this.settings;
+    const netFold = inv.summaryTokens - foldOut;
+    const incrementalOut = preset !== 'paper-v1'
+      ? this.est.expectedFoldOut(inv.summaryTokens, true)
+      : Math.max(0, foldOut - this.est.getCompactOut());
+    const mixedNet = preset !== 'paper-v1' ? inv.summaryTokens - incrementalOut : netFold;
+    const rent = (pool: Parameters<RentCost>[0]['pool'], savedTokens: number) => {
+      if (savedTokens <= 0) return 0;
+      if (!rentCost) return savedTokens;
+      const value = rentCost({ pool, inputTokens: latestTokens, savedTokens, usableWindow: this.cfg.usableWindow });
+      if (!Number.isFinite(value) || value < 0) throw Error('Invalid rentCost result');
+      return value;
+    };
+    const doneRent = rent('done', netDone);
+    const activeRent = rent('active', netActiveOnly);
+    const foldRent = rent('fold', netFold);
+    const mixedRent = mixedNet === netFold ? foldRent : rent('fold', mixedNet);
 
-    this.rentDone += netDone;
-    this.rentActive += netActiveOnly;
-    if (inv.summaryCount >= 2) this.rentSummary += netFold;
-    else {
-      this.rentSummary = 0;
+    this.rentDone += doneRent;
+    this.rentActive += activeRent;
+    if (inv.summaryCount >= 2) {
+      this.rentSummary += foldRent;
+      this.rentMixed += mixedRent;
+    } else {
+      this.rentSummary = this.rentMixed = 0;
       this.foldAuthorized = false;
       this.foldOnlyLatch = false;
     }
@@ -397,7 +429,7 @@ export class PolicyController {
       compactOut,
       suffixActive,
     );
-    const cFixFold = computeFixedCompactionCost(
+    const cFixFold = lambda * computeFixedCompactionCost(
       this.cfg.rates,
       cw,
       latestTokens,
@@ -409,7 +441,7 @@ export class PolicyController {
       POLICY_PRIORS.MIN_PAYBACK_CALLS,
       Math.round(POLICY_PRIORS.PAYBACK_TAU_MULT * tau),
     );
-    const activeTotalCost = cFixActiveAll + Math.round(expectedReworkActive);
+    const activeTotalCost = lambda * (cFixActiveAll + Math.round(expectedReworkActive));
     const doneMissRate = this.est.getDoneMissRate();
     const expectedReworkDone =
       doneMissRate > 0
@@ -423,37 +455,38 @@ export class PolicyController {
               ),
           )
         : 0;
-    const doneTotalCost = cFixDone + expectedReworkDone;
+    const doneTotalCost = lambda * (cFixDone + expectedReworkDone);
     const donePaybackCalls = Math.max(
       POLICY_PRIORS.MIN_PAYBACK_CALLS,
       Math.round(POLICY_PRIORS.PAYBACK_TAU_MULT * this.est.getDonePaybackTau()),
     );
+    const combinedRent = rentCost ? activeRent + doneRent : netDoneAndOlder;
     const doneDue =
       !postCompactionCooldown &&
       netDone > 0 &&
       this.rentDone >= doneTotalCost &&
-      netDone * donePaybackCalls >= doneTotalCost;
+      doneRent * donePaybackCalls >= doneTotalCost;
     const activeDue =
       !postCompactionCooldown &&
       activeOlderTokens > 0 &&
       netDoneAndOlder > 0 &&
-      this.rentActive >= POLICY_PRIORS.ACTIVE_SKI_RENTAL_MULT * activeTotalCost &&
-      netDoneAndOlder * maxPaybackCalls >= activeTotalCost;
+      this.rentActive >= this.settings.activeWorkHysteresis * activeTotalCost &&
+      combinedRent * maxPaybackCalls >= activeTotalCost;
     const foldDue =
       !postCompactionCooldown &&
       inv.summaryCount >= 2 &&
       netFold > 0 &&
       this.rentSummary >= cFixFold &&
-      netFold * maxPaybackCalls >= cFixFold;
+      foldRent * maxPaybackCalls >= cFixFold;
 
     const canPiggyback = (deletedWorkTokens: number, workSuffixWithText: number) => {
-      if (inv.summaryCount < 2 || netFold <= 0) return false;
+      if (inv.summaryCount < 2 || mixedNet <= 0) return false;
       const workNodeSuffix = Math.max(0, workSuffixWithText - POLICY_PRIORS.SUFFIX_TEXT_TOKENS);
       const extraRewrite = Math.max(0, inv.postSummarySuffixTokens - deletedWorkTokens - workNodeSuffix);
       const deltaCost = Math.round(
-        (rOutRate / rCEff) * Math.max(0, foldOut - compactOut) + kRewriteRate * extraRewrite,
+        (rOutRate / rCEff) * incrementalOut + kRewriteRate * extraRewrite,
       );
-      return this.rentSummary >= Math.max(1, deltaCost);
+      return this.rentMixed >= lambda * Math.max(1, deltaCost);
     };
 
     // --- 3. Physical Hard-Window Valve vs Economic Pricing-Cliff Valve ---
@@ -500,7 +533,7 @@ export class PolicyController {
         protectedTailStartId = protectedNodes[0]?.id;
         this.rentDone = 0;
         this.rentActive = 0;
-      } else if (netDoneAndOlder > 0 && inv.summaryCount >= 2 && netDoneAndOlder + netFold >= neededRelief) {
+      } else if (netDoneAndOlder > 0 && inv.summaryCount >= 2 && netDoneAndOlder + mixedNet >= neededRelief) {
         // Combine unprotected work + summary fold BEFORE relaxing working-memory protection!
         mode = 'urgent';
         if (activeOlderTokens > 0) this.activeSplitUnlocked = true;
@@ -511,7 +544,7 @@ export class PolicyController {
         this.foldOnlyLatch = false;
         this.rentDone = 0;
         this.rentActive = 0;
-        this.rentSummary = 0;
+        this.rentSummary = this.rentMixed = 0;
       } else {
         let emergencyPool: PolicyNode[] | undefined;
         let emergencyTailStart: string | undefined;
@@ -543,7 +576,7 @@ export class PolicyController {
           mode = 'fold';
           selected = inv.summaryNodes;
           this.foldAuthorized = true;
-          this.rentSummary = 0;
+          this.rentSummary = this.rentMixed = 0;
         } else if (emergencyPool && emergencyNet > netDoneAndOlder) {
           mode = 'urgent';
           emergencyTailRelaxed = true;
@@ -553,10 +586,10 @@ export class PolicyController {
           protectedTailStartId = emergencyTailStart;
           this.rentDone = 0;
           this.rentActive = 0;
-          if (emergencyNet < neededRelief && inv.summaryCount >= 2 && netFold > 0) {
+          if (emergencyNet < neededRelief && inv.summaryCount >= 2 && mixedNet > 0) {
             piggybackFold = true;
             this.foldAuthorized = true;
-            this.rentSummary = 0;
+            this.rentSummary = this.rentMixed = 0;
           }
         } else if (netDoneAndOlder > 0) {
           mode = 'urgent';
@@ -565,16 +598,16 @@ export class PolicyController {
           protectedTailStartId = protectedNodes[0]?.id;
           this.rentDone = 0;
           this.rentActive = 0;
-          if (netDoneAndOlder < neededRelief && inv.summaryCount >= 2 && netFold > 0) {
+          if (netDoneAndOlder < neededRelief && inv.summaryCount >= 2 && mixedNet > 0) {
             piggybackFold = true;
             this.foldAuthorized = true;
-            this.rentSummary = 0;
+            this.rentSummary = this.rentMixed = 0;
           }
         } else if (inv.summaryCount >= 2 && netFold > 0) {
           mode = 'fold';
           selected = inv.summaryNodes;
           this.foldAuthorized = true;
-          this.rentSummary = 0;
+          this.rentSummary = this.rentMixed = 0;
         }
       }
       if (mode !== 'none') this.lastUrgentHeadroom = hardHeadroom;
@@ -587,7 +620,7 @@ export class PolicyController {
         const subCliffSaved = Math.max(0, Math.min(net, cliff - (latestTokens - net)));
         return subCliffSaved > 0 && (subCliffSaved / Math.max(1, gMean)) * cliffDeltaPerTurn >= cost;
       };
-      if (tryCliff(netDone, cFixDone)) {
+      if (tryCliff(netDone, lambda * cFixDone)) {
         mode = 'cliff';
         selected = inv.completedNodes;
         protectedTailStartId = activeOlderNodes[0]?.id ?? protectedNodes[0]?.id;
@@ -603,7 +636,7 @@ export class PolicyController {
         mode = 'fold';
         selected = inv.summaryNodes;
         this.foldAuthorized = true;
-        this.rentSummary = 0;
+        this.rentSummary = this.rentMixed = 0;
       }
       if (mode !== 'none') this.lastCliffHeadroom = cliffHeadroom;
     }
@@ -617,7 +650,7 @@ export class PolicyController {
         if (canPiggyback(inv.completedTokens, suffixDone)) {
           piggybackFold = true;
           this.foldAuthorized = true;
-          this.rentSummary = 0;
+          this.rentSummary = this.rentMixed = 0;
         }
       } else if (
         activeDue ||
@@ -626,7 +659,7 @@ export class PolicyController {
           activeOlderTokens > 0 &&
           netDoneAndOlder > 0 &&
           this.rentActive >= activeTotalCost &&
-          netDoneAndOlder * maxPaybackCalls >= activeTotalCost)
+          combinedRent * maxPaybackCalls >= activeTotalCost)
       ) {
         mode = 'active';
         this.activeSplitUnlocked = true;
@@ -637,13 +670,13 @@ export class PolicyController {
         if (canPiggyback(doneAndOlderTokens, suffixActive)) {
           piggybackFold = true;
           this.foldAuthorized = true;
-          this.rentSummary = 0;
+          this.rentSummary = this.rentMixed = 0;
         }
       } else if (foldDue) {
         mode = 'fold';
         selected = inv.summaryNodes;
         this.foldAuthorized = true;
-        this.rentSummary = 0;
+        this.rentSummary = this.rentMixed = 0;
       }
     }
 

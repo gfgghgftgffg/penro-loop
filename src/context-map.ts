@@ -17,9 +17,7 @@ export function textBlocks(content: unknown): string {
     : '';
 }
 export function isReceiptContent(content: unknown): boolean {
-  return /^\s*(?:<penro_receipt>|(?:Replaced|Deleted) r\d+\b|Deleted preparation\b)/i.test(
-    textBlocks(content),
-  );
+  return /^\s*<penro_receipt>[^<>]+<\/penro_receipt>\s*$/.test(textBlocks(content));
 }
 
 function snippet(text: string) {

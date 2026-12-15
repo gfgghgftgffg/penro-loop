@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { Runtime, PenroLoop, type Message } from '../src/index.ts';
 import { session } from './session.ts';
 
@@ -61,4 +61,55 @@ test('immutable snapshots, file capture, restart, fork and source recovery', (t)
   assert.equal(child.view()[0].text, 'before');
   assert.equal(loop.view()[0].text, 'new');
   assert.throws(() => runtime.prepare([{ start_id: 'missing', end_id: b.id, replacement_file: null }]));
+});
+
+test('fork retains safe ancestors but never publishes later facts or snapshots', (t) => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const raw = ['first', 'boundary', 'private-future'].map((id) => ({ id, role: 'assistant', content: id }));
+  const [first] = parent.sync(raw.slice(0, 1));
+  const safe = parent.replace([{ start_id: first.id, text: 'safe' }]);
+  const [, boundary, future] = parent.sync(raw);
+  const later = parent.replace([{ start_id: boundary.id, text: 'second' }]);
+  const tail = parent.replace([{ start_id: future.id, text: 'private-summary' }]);
+  const summary = later.messages[1].id;
+  for (const [index, point] of [
+    { through: summary }, { commit: later.commit, through: summary }, { commit: safe.commit },
+  ].entries()) {
+    const options = { ...o, session: 'child' + index, directory: join(o.workspace, 'child' + index) };
+    parent.fork({ ...options, point });
+    const child = new PenroLoop(options);
+    assert.deepEqual(child.view().map(n => n.id), parent.at(point).map(n => n.id));
+    assert.ok(child.history().includes(safe.commit));
+    for (const commit of [later.commit, tail.commit]) {
+      assert.ok(!child.history().includes(commit));
+      assert.throws(() => child.at({ commit }), /Unknown saved version/);
+    }
+    for (const id of [future.id, tail.messages.at(-1)!.id]) {
+      assert.equal(child.historicalNode(id), undefined);
+      assert.throws(() => child.sources(id), /Unknown message node/);
+      assert.throws(() => child.at({ through: id }), /Unknown historical message/);
+    }
+    for (const commit of child.history()) {
+      const nodes = child.at({ commit });
+      assert.doesNotMatch(JSON.stringify([nodes, nodes.flatMap(n => child.sources(n.id))]), /private-/);
+    }
+    if (point.through) assert.equal(child.sources(summary)[0].content, 'boundary');
+    for (const name of ['history.jsonl', 'history.txt'])
+      assert.doesNotMatch(readFileSync(join(options.directory, name), 'utf8'), /private-/);
+  }
+});
+
+test('a later rewritten correction cannot follow its anchor into a prefix fork', (t) => {
+  const o = session(t);
+  const parent = new PenroLoop({ ...o, preset: 'experimental' });
+  const [old, anchor] = parent.sync(['old', 'anchor'].map(id => ({ id, role: 'user', content: id })));
+  const summary = parent.replace([{ start_id: old.id, text: 'summary' }]).messages[0];
+  const correction = parent.replace([{ start_id: summary.id, text: 'private-note', correction: true }]).messages.at(-1)!;
+  const rewrite = parent.replace([{ start_id: correction.id, text: 'private-rewrite', override: true }]);
+  const opts = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  parent.fork({ ...opts, point: { commit: rewrite.commit, through: anchor.id } });
+  const child = new PenroLoop(opts);
+  assert.deepEqual(child.view().map(n => n.id), [summary.id, anchor.id]);
+  assert.doesNotMatch(readFileSync(join(opts.directory, 'history.jsonl'), 'utf8'), /private-/);
 });

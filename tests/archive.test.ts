@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readlinkSync, symlinkSync, writeFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { statSync, readlinkSync, symlinkSync, writeFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { PenroLoop, type Message } from '../src/spi.ts';
 import { recoverBody, readable } from '../src/structure-view.ts';
@@ -8,7 +8,7 @@ import { session } from './session.ts';
 
 test('inline spans survive mixed deletion, fold and reopen', (t) => {
   const o = session(t);
-  const core = new PenroLoop(o);
+  const core = new PenroLoop({ ...o, preset: 'paper-v1' });
   const raw = ['one', 'two', 'three'].map((id) => ({ id, content: id, role: 'user' }));
   const [a, b] = core.sync(raw);
   assert.equal(core.find(['two'])[0].id, b.id);
@@ -35,6 +35,10 @@ test('optional alias, Git exclusion and paginated references never exceed chunk 
   assert.match(result.text!, /\.penro\/catalog/);
   const catalog = readFileSync(join(o.directory, 'catalog', result.id + '.md'), 'utf8');
   const lines = readFileSync(join(o.directory, 'history.txt'), 'utf8').split('\n');
+  for (const dir of [o.directory, join(o.directory, 'catalog'), join(o.directory, 'tool-out')])
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+  for (const name of ['history.jsonl', 'history.txt', 'active.json', 'catalog/' + result.id + '.md'])
+    assert.equal(statSync(join(o.directory, name)).mode & 0o777, 0o600);
   const refs = [...catalog.matchAll(/history\.txt:(\d+)-(\d+)/g)];
   assert.ok(refs.length > 40);
   assert.ok(catalog.includes('## 2:'));
@@ -84,4 +88,16 @@ test('dangling aliases are preserved and the session uses its absolute archive p
   const core = new PenroLoop({ ...o, workspaceLink: true });
   assert.equal(core.archive, o.directory);
   assert.equal(readlinkSync(alias), 'missing');
+});
+
+test('ordinary prose about edits remains a protected request', (t) => {
+  const loop = new PenroLoop(session(t));
+  for (const content of ['Deleted r123 yesterday...', 'Replaced r123 with a draft', 'Deleted preparation notes',
+    '<penro_receipt>unfinished', '<penro_receipt>Deleted r1.</penro_receipt> follow up']) {
+    const [request] = loop.sync([
+      { id: 'request', role: 'user', content },
+      { id: 'receipt', role: 'user', content: '<penro_receipt>Deleted r123.</penro_receipt>' },
+    ]);
+    assert.throws(() => loop.replace([{ start_id: request.id, text: null }]), /Latest user request/);
+  }
 });

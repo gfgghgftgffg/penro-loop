@@ -3,9 +3,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Node } from '../src/messages.ts';
 import { UnifiedExpectedValueEngine } from '../src/engine.ts';
-import { SessionEstimators, POLICY_PRIORS } from '../src/policy-estimators.ts';
+import { SessionEstimators as Estimators, POLICY_PRIORS } from '../src/policy-estimators.ts';
 import {
-  PolicyController,
+  PolicyController as Controller,
   computeFixedCompactionCost,
   computeReworkCost,
   validateDeletionBoundary,
@@ -15,6 +15,14 @@ import {
   type PolicyConfig,
   type CompactionEvent,
 } from '../src/context-policy.ts';
+
+// Never inherit the host default or environment when replaying the frozen policy.
+class PolicyController extends Controller {
+  constructor(cfg: PolicyConfig) { super({ ...cfg, preset: 'paper-v1' }); }
+}
+class SessionEstimators extends Estimators {
+  constructor() { super('paper-v1'); }
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = join(HERE, 'fixtures');
@@ -51,7 +59,7 @@ export interface PolicyUnderTest {
   onCompacted(ev: CompactionEvent): void;
 }
 
-const RATE_CARDS: Record<string, { rates: PriceRates; cw: number }> = {
+export const RATE_CARDS: Record<string, { rates: PriceRates; cw: number }> = {
   standard: { rates: [10, 1, 50], cw: 1 },
   discount: { rates: [2, 0.1, 10], cw: 1 },
   tenXCheaper: { rates: [1, 0.1, 5], cw: 1 },
@@ -86,11 +94,14 @@ export function stepBillUsd(
   return (mult * (uncached * rates[0] * cw + cachedTokens * rates[1] + outputTokens * rates[2])) / 1_000_000;
 }
 
-class PaperAdapter implements PolicyUnderTest {
-  name = 'paper-v1';
-  private ctrl!: PolicyController;
+export class ReplayAdapter implements PolicyUnderTest {
+  readonly name: 'latest' | 'paper-v1' | 'experimental';
+  private ctrl!: Controller;
+  constructor(preset: 'latest' | 'paper-v1' | 'experimental') {
+    this.name = preset;
+  }
   reset(cfg: PolicyConfig) {
-    this.ctrl = new PolicyController(cfg);
+    this.ctrl = new Controller({ ...cfg, preset: this.name });
   }
   onUserTurn() {
     this.ctrl.onUserTurn();
@@ -134,6 +145,36 @@ class PaperAdapter implements PolicyUnderTest {
   onCompacted(ev: CompactionEvent) {
     this.ctrl.onCompacted(ev);
   }
+}
+
+class PaperAdapter extends ReplayAdapter {
+  constructor() { super('paper-v1'); }
+}
+
+// Keep the frozen output-size model separate from the learning event. A mixed
+// replacement still has work-sized output, but latest learns its incremental fold cost.
+function replayCompaction(policy: PolicyUnderTest, dec: PolicyDecisionSnapshot, removed: SimNode[],
+  deleteWork = false): CompactionEvent {
+  const summaries = removed.filter(n => n.kind === 'summary');
+  const removedTokens = removed.reduce((total, n) => total + n.tokens, 0);
+  const pureFold = dec.mode === 'fold' || (summaries.length >= 2 && summaries.length === removed.length);
+  const summaryTokens = pureFold
+    ? Math.min(4500, Math.max(400, Math.round(removedTokens * 0.35)))
+    : deleteWork ? 0 : Math.min(1800, Math.max(300, Math.round(removedTokens * 0.08)));
+  const nonPaper = policy.name !== 'paper-v1';
+  const fold = nonPaper ? summaries.length > 0 : pureFold;
+  const onlySummaries = nonPaper ? summaries.length === removed.length : pureFold;
+  const done = nonPaper && dec.partition
+    ? removed.every(n => n.kind === 'summary' || dec.partition!.completedIds.includes(n.id))
+    : dec.mode === 'done';
+  return {
+    kind: !summaryTokens ? 'delete' : fold ? 'fold' : 'append',
+    pool: onlySummaries ? 'fold' : done ? 'done' : 'active',
+    removedTokens,
+    summaryTokens,
+    removedSummaryCount: summaries.length,
+    removedSummaryTokens: summaries.reduce((total, n) => total + n.tokens, 0),
+  };
 }
 
 type ScenarioResult = {
@@ -445,17 +486,9 @@ function runScenario(
         fail(`guard rejected simulated compaction ids=${[...candSet].join(',')}`);
       }
       const removed = nodes.filter((n) => candSet.has(n.id));
-      const removedTok = removed.reduce((a, n) => a + n.tokens, 0);
-      const removedSumCount = removed.filter((n) => n.kind === 'summary').length;
-      const isFold =
-        dec.mode === 'fold' || (removedSumCount >= 2 && removed.every((n) => n.kind === 'summary'));
-      const isPureDelete = pattern === 'pure_delete_mode' && !isFold;
-      const newSumTok = isPureDelete
-        ? 0
-        : isFold
-          ? Math.min(4500, Math.max(400, Math.round(removedTok * 0.35)))
-          : Math.min(1800, Math.max(300, Math.round(removedTok * 0.08)));
-
+      const event = replayCompaction(policy, dec, removed, pattern === 'pure_delete_mode');
+      const newSumTok = event.summaryTokens;
+      const isPureDelete = event.kind === 'delete';
       res.totalUsd += stepBillUsd(
         latest,
         Math.min(prevPrefix, latest),
@@ -493,13 +526,7 @@ function runScenario(
 
       if (isPureDelete && newSumTok === 0) res.pureDeletes++;
       res.compactions++;
-      policy.onCompacted({
-        kind: isPureDelete ? 'delete' : isFold ? 'fold' : 'append',
-        pool: isFold ? 'fold' : dec.mode === 'done' ? 'done' : 'active',
-        removedTokens: removedTok,
-        summaryTokens: newSumTok,
-        removedSummaryCount: removedSumCount,
-      });
+      policy.onCompacted(event);
     } else if (latest > cfg.usableWindow) {
       res.nativeCompactions++;
       const keep = nodes.slice(-2);
@@ -582,7 +609,7 @@ function runNativeBaseline(
   return { usd, nativeCompactions };
 }
 
-function replayFixture(
+export function replayFixture(
   policy: PolicyUnderTest,
   fixtureFile: string,
   usableWindow: number,
@@ -645,13 +672,8 @@ function replayFixture(
         throw new Error(`Replay guard rejected ids=${[...candSet].join(',')}`);
       }
       const removed = nodes.filter((n) => candSet.has(n.id));
-      const removedTok = removed.reduce((a, n) => a + n.tokens, 0);
-      const removedSumCount = removed.filter((n) => n.kind === 'summary').length;
-      const isFold =
-        dec.mode === 'fold' || (removedSumCount >= 2 && removed.every((n) => n.kind === 'summary'));
-      const newSumTok = isFold
-        ? Math.min(4500, Math.max(400, Math.round(removedTok * 0.35)))
-        : Math.min(1800, Math.max(300, Math.round(removedTok * 0.08)));
+      const event = replayCompaction(policy, dec, removed);
+      const newSumTok = event.summaryTokens;
       usd += stepBillUsd(latest, Math.min(prevPrefix, latest), newSumTok + 200, rates, 1);
       const firstIdx = nodes.findIndex((n) => candSet.has(n.id));
       const kept = nodes.filter((n) => !candSet.has(n.id));
@@ -665,16 +687,10 @@ function replayFixture(
       });
       prevPrefix = raw.baseTokens + nodes.slice(0, Math.max(0, firstIdx)).reduce((a, n) => a + n.tokens, 0);
       compactions++;
-      if (isFold) foldC++;
+      if (event.kind === 'fold') foldC++;
       else if (dec.mode === 'active') activeC++;
       else doneC++;
-      policy.onCompacted({
-        kind: isFold ? 'fold' : 'append',
-        pool: isFold ? 'fold' : dec.mode === 'done' ? 'done' : 'active',
-        removedTokens: removedTok,
-        summaryTokens: newSumTok,
-        removedSummaryCount: removedSumCount,
-      });
+      policy.onCompacted(event);
     } else if (latest > usableWindow) {
       nativeCompactions++;
       const keep = nodes.slice(-4);
@@ -1638,7 +1654,7 @@ function runAdversarialGates(): string[] {
         }
       }
     }
-    const engine = new UnifiedExpectedValueEngine({ window: 240000, unified: {} });
+    const engine = new UnifiedExpectedValueEngine({ preset: 'paper-v1', window: 240000, unified: {} });
     const controller = new PolicyController(config);
     const distances: number[] = [];
     let misses = 0;

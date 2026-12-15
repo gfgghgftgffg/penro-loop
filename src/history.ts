@@ -50,12 +50,21 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   const end = visible.indexOf(id);
   if (end < 0) throw new Error('The selected message is not visible at this version.');
   const prefix = visible.slice(0, end + 1);
-  const basePositions = new Map(state.base.map((id, index) => [id, index]));
-  const positions = (id: string): number[] =>
-    basePositions.has(id) ? [basePositions.get(id)!] : state.nodes[id].sources.flatMap(positions);
-  const last = Math.max(...prefix.flatMap(positions));
+  // Trace the prefix back through edits. Appended corrections have no raw
+  // position of their own and must follow their anchor only when selected.
+  const needed = new Set(prefix);
+  for (const edit of state.edits.toReversed()) {
+    if (edit.replacement && needed.has(edit.replacement))
+      for (const source of edit.sources) needed.add(source);
+  }
+  const last = state.base.findLastIndex((source) => needed.has(source));
   state.base = state.base.slice(0, last + 1);
-  return retainedState(state);
+  state.edits = state.edits.filter((edit) => !edit.insertAfter || (edit.replacement && needed.has(edit.replacement)));
+  const selected = retainedState(state);
+  const replay = currentIds(selected);
+  if (replay.length !== prefix.length || replay.some((node, i) => node !== prefix[i]))
+    throw Error('Cannot isolate the selected historical prefix.');
+  return selected;
 }
 
 /** Copy only the selected past and its sources; the parent's future stays there. */
@@ -86,5 +95,6 @@ export function retainedState(state: State): State {
   const receipts = Object.fromEntries(
     Object.entries(state.receipts ?? {}).filter(([call]) => calls.has(call)),
   );
-  return { ...state, nodes, edits, receipts };
+  const omittedCalls = state.omittedCalls?.filter((call) => calls.has(call));
+  return { ...state, nodes, edits, receipts, omittedCalls };
 }

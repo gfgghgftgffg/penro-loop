@@ -1,3 +1,5 @@
+import { failedCalls, readTargets } from './read-targets.ts';
+import { policySettings, type PresetInput } from './presets.ts';
 import type { Node } from './messages.ts';
 import type { EngineOptions, CompactionCommitEvent, SafetyValveState } from './policy-types.ts';
 import { resolvePriceRates } from './policy-types.ts';
@@ -12,11 +14,13 @@ import {
 } from './context-policy.ts';
 import { POLICY_PRIORS } from './policy-estimators.ts';
 
+const MAX_TRACKED_OFFLOADS = 256;
 const FILE_REF_RE = /[A-Za-z0-9_./-]+\.(?:js|jsx|ts|tsx|py|c|h|json|md|csv|txt)/g;
 const TOOL_OUT_RE = /(?:^|[\s"'=:\\/])(tool-out\/[^/\s"'\\\]}),;|&<>`]+)/g;
 function normalizeToolOutKey(raw: string): string | null {
   return (
     raw
+      .replaceAll('\\', '/')
       .matchAll(TOOL_OUT_RE)
       .next()
       .value?.[1].replace(/[.:]+$/, '') ?? null
@@ -44,6 +48,7 @@ function toPolicyNodes(nodes: readonly Node[]): PolicyNode[] {
 
 export class UnifiedExpectedValueEngine {
   private readonly options: EngineOptions;
+  private settings: ReturnType<typeof policySettings>;
   private nodesProvider?: () => readonly Node[];
   private policy?: PolicyController;
   private policyModel?: string;
@@ -51,7 +56,7 @@ export class UnifiedExpectedValueEngine {
   private fileLastSeenStep = new Map<string, number>();
   private reuseStepCounter = 0;
   private workingStepCounter = 0;
-  private pendingOffloads = new Map<string, number>();
+  private pendingOffloads = new Map<string, { createdStep: number; registeredAt?: number }>();
   private resolvedOffloads = new Set<string>();
   private archiveMissCount = 0;
   private offloadRereadCount = 0;
@@ -74,11 +79,32 @@ export class UnifiedExpectedValueEngine {
   model?: string;
   band = 0;
   constructor(options: EngineOptions) {
-    this.options = options;
+    this.options = { ...options };
+    this.settings = policySettings(options);
     this.activeSafetyValve = this.defaultSafetyValve();
+  }
+  get preset() { return this.settings.preset; }
+
+  setPreset(preset: PresetInput) {
+    const next = policySettings({ ...this.options, preset });
+    if (next.preset === this.preset) return;
+    this.settings = next;
+    this.policy = undefined;
+    this.lastPools.clear();
+    this.lastVisibleTokens = this.lastDecisionRemovableTokens = 0;
+    this.pendingOffloads.clear();
+    this.resolvedOffloads.clear();
+    this.fileLastSeenStep.clear();
+    this.seenNodeIds.clear();
+    this.workingStepCounter = this.reuseStepCounter = 0;
+    this.lastOutputTokens = undefined;
+    // Existing completed calls predate the switch. Do not learn them a second time.
+    for (const node of this.nodesProvider?.() ?? [])
+      if (node.complete && node.id.startsWith('r')) this.seenNodeIds.add(node.id);
   }
   private policyConfig() {
     return {
+      ...this.settings,
       usableWindow: this.options.window,
       cliff: this.options.unified.pricingCliffTokens,
       rates: resolvePriceRates(this.model, this.options.unified.priceRates),
@@ -99,9 +125,9 @@ export class UnifiedExpectedValueEngine {
     return this.policy;
   }
   private resolveExpiredOffloads(policy: PolicyController, forceAll = false) {
-    if (!this.pendingOffloads.size) return;
+    if (this.preset === 'experimental' || !this.pendingOffloads.size) return;
     const horizon = Math.round(policy.getReuseTau());
-    for (const [relPath, createdStep] of [...this.pendingOffloads.entries()]) {
+    for (const [relPath, { createdStep }] of [...this.pendingOffloads.entries()]) {
       if (forceAll || this.workingStepCounter - createdStep >= horizon) {
         this.pendingOffloads.delete(relPath);
         if (!this.resolvedOffloads.has(relPath)) {
@@ -126,45 +152,46 @@ export class UnifiedExpectedValueEngine {
           if (key) readToolOuts.add(key);
         }
       };
+      const failed = this.preset !== 'paper-v1' ? failedCalls(node.messages ?? []) : undefined;
       for (const msg of node.messages ?? []) {
-        const calls = msg.callContents ? Object.values(msg.callContents) : [];
-        if (calls.length) {
-          for (const rawCall of calls) {
-            const sep = rawCall.indexOf(' ');
-            const tool = sep >= 0 ? rawCall.slice(0, sep) : rawCall;
-            const argStr = sep >= 0 ? rawCall.slice(sep + 1) : '';
-            if (tool === 'penro_context') {
-              try {
-                const parsed = JSON.parse(argStr);
-                const op =
-                  parsed?.action ?? parsed?.op ?? parsed?.command ?? (parsed?.changes ? 'replace' : '');
-                if (op === 'read') isArchiveMiss = true;
-              } catch {
-                if (/"(?:action|op|command)"\s*:\s*"read"/.test(argStr)) isArchiveMiss = true;
-              }
-            } else {
-              const root = this.options.archiveRoot;
-              const normalized = root ? argStr.replaceAll(root + '/', '.penro/') : argStr;
-              if (ARCHIVE_REF_RE.test(normalized)) isArchiveMiss = true;
-              collectToolOuts(argStr);
-              for (const path of normalized.match(FILE_REF_RE) ?? []) {
-                if (!/(?:^|\/)\.penro\//.test(path)) filePaths.add(path);
-              }
+        for (const [id, rawCall] of Object.entries(msg.callContents ?? {})) {
+          if (failed?.has(id)) continue;
+          const sep = rawCall.indexOf(' ');
+          const tool = sep >= 0 ? rawCall.slice(0, sep) : rawCall;
+          const argStr = sep >= 0 ? rawCall.slice(sep + 1) : '';
+          const root = this.options.archiveRoot;
+          const posixArg = argStr.replace(/\\+/g, '/');
+          const posixRoot = root?.replace(/\\+/g, '/');
+          const normalized = posixRoot ? posixArg.replaceAll(posixRoot + '/', '.penro/') : posixArg;
+          if (this.preset !== 'paper-v1') {
+            for (const target of readTargets(tool, argStr, root)) {
+              if (!target.startsWith('tool-out/')) isArchiveMiss = true;
+              else readToolOuts.add(target);
             }
+          } else if (tool === 'penro_context') {
+            try {
+              const parsed = JSON.parse(argStr);
+              const op =
+                parsed?.action ?? parsed?.op ?? parsed?.command ?? (parsed?.changes ? 'replace' : '');
+              if (op === 'read') isArchiveMiss = true;
+            } catch {
+              if (/"(?:action|op|command)"\s*:\s*"read"/.test(argStr)) isArchiveMiss = true;
+            }
+          } else {
+            if (ARCHIVE_REF_RE.test(normalized)) isArchiveMiss = true;
+            collectToolOuts(normalized);
+          }
+          if (tool === 'penro_context') continue;
+          for (const path of normalized.match(FILE_REF_RE) ?? []) {
+            if (this.preset !== 'paper-v1' && /(?:^|\/)tool-out\//.test(path)) continue;
+            if (!/(?:^|\/)\.penro\//.test(path)) filePaths.add(path);
           }
         }
       }
       if (isArchiveMiss) {
         this.recordArchiveMiss(policy);
       }
-      for (const rel of readToolOuts) {
-        if (this.pendingOffloads.has(rel)) {
-          this.resolvedOffloads.add(rel);
-          this.pendingOffloads.delete(rel);
-          this.offloadRereadCount++;
-          policy.onOffloadOutcome(true);
-        }
-      }
+      for (const rel of readToolOuts) this.recordReread(rel, policy);
       for (const path of filePaths) {
         const prev = this.fileLastSeenStep.get(path);
         if (prev !== undefined) {
@@ -175,9 +202,21 @@ export class UnifiedExpectedValueEngine {
       }
     }
   }
+  private recordReread(rel: string, policy: PolicyController) {
+    const pending = this.pendingOffloads.get(rel);
+    if (!pending) return false;
+    this.resolvedOffloads.add(rel);
+    this.pendingOffloads.delete(rel);
+    this.offloadRereadCount++;
+    if (this.preset === 'experimental') {
+      if (this.resolvedOffloads.size > MAX_TRACKED_OFFLOADS)
+        this.resolvedOffloads.delete(this.resolvedOffloads.values().next().value!);
+      policy.registerReread(pending.registeredAt);
+    } else policy.onOffloadOutcome(true);
+    return true;
+  }
   recordArchiveMiss(policy = this.ensurePolicy()) {
-    this.archiveMissCount++;
-    policy.onReuseObserved(policy.getReuseTau(), true);
+    if (policy.onReuseObserved(policy.getReuseTau(), true) !== false) this.archiveMissCount++;
   }
   setActiveNodesProvider(fn: () => readonly Node[]) {
     this.nodesProvider = fn;
@@ -266,6 +305,8 @@ export class UnifiedExpectedValueEngine {
       kind,
       pool,
       removedTokens,
+      removedSummaryTokens: commit?.removedSummaryTokens ??
+        (commit && commit.removedNodeCount > 0 ? removedTokens * commit.removedSummaryCount / commit.removedNodeCount : undefined),
       summaryTokens: sumTok,
       removedSummaryCount: commit?.removedSummaryCount ?? 0,
       compactionOutputTokens: observedOut,
@@ -275,7 +316,7 @@ export class UnifiedExpectedValueEngine {
   getBashIngressThresholdTokens(qPrior?: number) {
     const policy = this.ensurePolicy();
     const rates = resolvePriceRates(this.model, this.options.unified.priceRates);
-    const carry = Math.round(policy.getReuseTau());
+    const carry = policy.getCarrySteps();
     return computeBashIngressThreshold(
       rates,
       this.options.unified.cacheWriteMultiplier ?? 1,
@@ -291,7 +332,7 @@ export class UnifiedExpectedValueEngine {
       resolvePriceRates(this.model, this.options.unified.priceRates),
       this.options.unified.cacheWriteMultiplier ?? 1,
       this.latest ?? 0,
-      Math.round(policy.getReuseTau()),
+      policy.getCarrySteps(),
       totalTokens,
       actualPreviewTokens,
       policy.getOffloadPrior(),
@@ -304,13 +345,24 @@ export class UnifiedExpectedValueEngine {
     this.bashIngressSavedTokens += Math.max(0, Math.round(savedTokens));
     const key = normalizeToolOutKey(relPath ?? '');
     if (key && !this.resolvedOffloads.has(key)) {
-      this.pendingOffloads.set(key, this.workingStepCounter);
+      if (this.preset === 'experimental') {
+        if (this.pendingOffloads.has(key)) return;
+        // Eviction leaves the already recorded trial unchanged.
+        if (this.pendingOffloads.size >= MAX_TRACKED_OFFLOADS)
+          this.pendingOffloads.delete(this.pendingOffloads.keys().next().value!);
+      }
+      this.pendingOffloads.set(key, {
+        createdStep: this.workingStepCounter,
+        registeredAt: this.preset === 'experimental' ? this.ensurePolicy().registerOffload() : undefined,
+      });
     }
   }
   onlineStats() {
     const policy = this.ensurePolicy();
     return {
-      policy_core: 'paper-v1',
+      policy_core: this.preset,
+      ...(this.preset === 'experimental' ? { carry_steps: policy.getCarrySteps() } : {}),
+      ...(this.preset !== 'paper-v1' ? { lambda: this.settings.lambda } : {}),
       policy_tau: Number(policy.getReuseTau().toFixed(2)),
       offload_q: Number(policy.getOffloadPrior().toFixed(4)),
       active_rent: policy.getActiveRent(),

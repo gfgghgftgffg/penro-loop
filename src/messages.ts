@@ -5,6 +5,9 @@ export interface Message {
   content: string;
   calls?: string[];
   resultFor?: string;
+  /** Failure of the result identified by resultFor, or per-call flags for batched results. */
+  isError?: boolean;
+  resultErrors?: Record<string, boolean>;
   replacement?: string;
   /** A slice of a shared host message; host identity itself never changes. */
   part?: string;
@@ -27,6 +30,7 @@ export interface Edit {
   sources: string[];
   replacement: string | null;
   order: number;
+  insertAfter?: boolean;
 }
 
 export interface State {
@@ -106,6 +110,10 @@ export function isComplete(messages: Message[]): boolean {
 
 /** Accepted replacements remain in force when the host retains only some sources. */
 export function applyEdit(current: string[], edit: Edit): string[] {
+  if (edit.insertAfter && edit.replacement) {
+    const anchor = current.indexOf(edit.sources[0]);
+    return anchor < 0 ? current : current.toSpliced(anchor + 1, 0, edit.replacement);
+  }
   const sources = new Set(edit.sources);
   const remaining: string[] = [];
   let insertion = -1;

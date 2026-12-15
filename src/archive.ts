@@ -1,3 +1,4 @@
+import { resolvePreset, type Preset } from './presets.ts';
 import { basename, join, resolve } from 'node:path';
 import {
   mkdirSync,
@@ -10,7 +11,7 @@ import {
   statSync,
   lstatSync,
 } from 'node:fs';
-import { estimateTextTokens as tokens } from './measure.ts';
+import { estimateNodeTokens, estimateTextTokens as tokens } from './measure.ts';
 import { isReceiptContent } from './context-map.ts';
 import { fixed, catalog, type Entry } from './catalog.ts';
 import type { Node as Group } from './messages.ts';
@@ -154,18 +155,24 @@ import { refreshOrganization } from './readable.ts';
 import { selectRange } from './messages.ts';
 
 export function bindArchive(root: string, workspace: string, link = false) {
-  for (const dir of ['catalog', 'tool-out']) mkdirSync(join(root, dir), { recursive: true });
+  for (const dir of ['catalog', 'tool-out']) mkdirSync(join(root, dir), { recursive: true, mode: 0o700 });
   if (!link) return root;
   const alias = join(workspace, '.penro');
   ensureGitExclude(workspace, '/.penro');
   const existing = lstatSync(alias, { throwIfNoEntry: false });
-  if (!existing) symlinkSync(root, alias, 'dir');
+  if (!existing) symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
   else if (existing.isSymbolicLink() && !existsSync(alias)) return root;
   if (realpathSync(alias) !== realpathSync(root)) throw Error('Workspace archive mismatch');
   return '.penro';
 }
 
-export type Replacement = { start_id: string; end_id?: string; text: string | null };
+export type Replacement = {
+  start_id: string;
+  end_id?: string;
+  text: string | null;
+  override?: boolean;
+  correction?: boolean;
+};
 
 function inherited(group: Group, root: string, prefix: string): Entry[] {
   const directory = group.text?.match(/<penro_directory>\n([\s\S]*?)\n<\/penro_directory>$/)?.[1];
@@ -177,7 +184,8 @@ function inherited(group: Group, root: string, prefix: string): Entry[] {
     });
   }
   return parse(directory).flatMap((entry) => {
-    if (![prefix, root, '.penro'].some((base) => entry.ref === join(base, 'catalog', group.id + '.md')))
+    const ref = entry.ref.replaceAll('\\', '/');
+    if (![prefix, root, '.penro'].some((base) => ref === `${base.replaceAll('\\', '/')}/catalog/${group.id}.md`))
       return [entry];
     return parse(readFileSync(join(root, 'catalog', group.id + '.md'), 'utf8'));
   });
@@ -189,6 +197,7 @@ export function replaceRanges(
   changes: Replacement[],
   callId: string | undefined,
   measure: (chosen: Group[], text: string | null) => void,
+  preset: Preset = resolvePreset(),
 ) {
   if (!Array.isArray(changes) || !changes.length) throw Error('No selected changes');
   const root = core.storage.directory,
@@ -208,10 +217,12 @@ export function replaceRanges(
     g.messages?.some((m) => m.role === 'user' && !isReceiptContent(m.content)),
   );
   const seen = new Set<string>();
+  const fields = ['start_id', 'end_id', 'text'];
+  if (preset === 'experimental') fields.push('correction', 'override');
   const validated = changes.map((change) => {
     if (
       !change ||
-      Object.keys(change).some((k) => !['start_id', 'end_id', 'text'].includes(k)) ||
+      Object.keys(change).some((k) => !fields.includes(k)) ||
       ![change.start_id, change.end_id === undefined ? change.start_id : change.end_id].every(
         (id) => typeof id === 'string' && /^[rx]\d{6,}$/.test(id),
       )
@@ -229,9 +240,22 @@ export function replaceRanges(
       (typeof change.text !== 'string' || !change.text.trim() || /<\/?penro_directory\b/.test(change.text))
     )
       throw Error('Supply nonempty plain summary text or null');
-    return { chosen, text: change.text, base: { start_id: change.start_id, end_id: end } };
+    const correction = preset === 'experimental' && Object.hasOwn(change, 'correction') ? change.correction : undefined;
+    const override = preset === 'experimental' && Object.hasOwn(change, 'override') ? change.override : undefined;
+    if ([correction, override].some((v) => v !== undefined && typeof v !== 'boolean'))
+      throw Error('Expected boolean correction or override');
+    if ((correction || override) &&
+        (chosen.length !== 1 || chosen[0].text === undefined || change.text === null || (correction && override)))
+      throw Error('Choose one correction mode for a single summary');
+    return { chosen, text: change.text, correction, override, base: { start_id: change.start_id, end_id: end } };
   });
-  for (const { chosen, text } of validated) measure(chosen, text);
+  if (preset === 'experimental' && validated.some((v) => v.correction)) {
+    if (validated.length !== 1) throw Error('Append one correction at a time');
+    return core.appendCorrection(validated[0].base.start_id, validated[0].text!, callId);
+  }
+  if (preset === 'paper-v1') {
+    for (const { chosen, text } of validated) measure(chosen, text);
+  }
   const records = new Map(refreshOrganization(core).map((r) => [r.id, r]));
   const lines = readFileSync(join(root, 'history.txt'), 'utf8').split('\n');
   function spans(chosen: Group[]) {
@@ -296,8 +320,11 @@ export function replaceRanges(
   const primary = validated.findIndex((v) => v.text !== null);
   const deleted = primary < 0 ? [] : validated.flatMap((v) => (v.text === null ? spans(v.chosen) : []));
   try {
-    const edits: Change[] = validated.map(({ chosen, text, base }, index) => {
-      if (text === null) return { ...base, replacement_file: null };
+    const edits: Change[] = validated.map(({ chosen, text, base, override }, index) => {
+      if (text === null) {
+        if (preset !== 'paper-v1') measure(chosen, null);
+        return { ...base, replacement_file: null };
+      }
       const entries = spans(chosen);
       if (index === primary) entries.push(...deleted);
       const directory = catalog(root, core.nextSummaryId(index), entries, prefix, (path, body) => {
@@ -305,7 +332,18 @@ export function replaceRanges(
         fixed(path, body);
         if (!exists) created.push(path);
       }).text;
-      return { ...base, replacement_markdown: text + (directory ? '\n' + directory : '') };
+      const markdown = text + (directory ? '\n' + directory : '');
+      // Measure the retained directory too, before publishing the edit.
+      if (preset !== 'paper-v1') measure(chosen, markdown);
+      // A non-adjacent fold can transfer text and index entries from deleted spans.
+      const transferred = index === primary && preset === 'experimental'
+        ? validated.filter(v => v.text === null).flatMap(v => v.chosen)
+            .reduce((sum, group) => sum + estimateNodeTokens(group), 0)
+        : 0;
+      if (preset === 'experimental' && chosen.length === 1 && chosen[0].text !== undefined && !override &&
+          tokens(markdown) >= tokens(chosen[0].text) + transferred)
+        throw Error('No summary reduction. Append with correction: true or explicitly rewrite with override: true.');
+      return { ...base, replacement_markdown: markdown };
     });
     if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
     return core.replace(edits, undefined, callId, '', false, false);

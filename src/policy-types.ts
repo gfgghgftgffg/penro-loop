@@ -1,16 +1,18 @@
+import type { PolicyOptions } from './presets.ts';
 export type PriceRates = [number, number, number]; // [uncachedIn, cachedIn, output] per 1M
 export type CompactionCommitEvent = {
   kind: 'append' | 'fold' | 'delete' | 'native';
   newSummaryTokens: number[];
   removedSummaryCount: number;
   removedNodeCount: number;
+  removedSummaryTokens?: number;
   removedTokens?: number;
   pool?: 'fold' | 'done' | 'active';
   compactionOutputTokens?: number;
   logicalRewriteTokens?: number;
 };
 
-export type EngineOptions = {
+export type EngineOptions = PolicyOptions & {
   archiveRoot?: string;
   window: number;
   unified: {

@@ -6,12 +6,12 @@ export type Entry = { cue: string; count: number; ref: string };
 const cue = (text: string) => Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 95).join('');
 export const label = (entry: Entry) => `- ${cue(entry.cue)} [${entry.count}] → ${entry.ref}`;
 export function fixed(file: string, text: string) {
-  mkdirSync(dirname(file), { recursive: true });
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   if (existsSync(file)) {
     if (readFileSync(file, 'utf8') !== text) throw Error('Immutable artifact collision: ' + file);
     return;
   }
-  writeFileSync(file, text, { flag: 'wx', mode: 0o444 });
+  writeFileSync(file, text, { flag: 'wx', mode: 0o600 });
 }
 export function catalog(
   root: string,

@@ -71,6 +71,7 @@ export function publicMessage(message: AgentMessage, id: string): Message {
               .map((block) => [block.id, `${block.name} ${JSON.stringify(block.arguments)}`]),
           )
         : undefined,
+    ...(message.role === 'toolResult' && message.isError === true ? { isError: true } : {}),
     resultFor: message.role === 'toolResult' ? message.toolCallId : undefined,
   };
 }
@@ -185,10 +186,14 @@ function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
 function observe(core: PenroLoop, m: Host) {
   if (m?.role !== 'assistant' || !m.usage || ['error', 'aborted'].includes(m.stopReason)) return;
   const u = m.usage;
-  const cached = u.cacheRead ?? u.input_tokens_details?.cached_tokens ?? 0;
+  const cached: number | undefined = u.cacheRead ?? u.input_tokens_details?.cached_tokens;
   const input = u.input_tokens ?? u.input + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
   if (!Number.isSafeInteger(input)) return;
   core.recordUsage({ input, cached, output: u.output ?? u.output_tokens ?? 0, cost: u.cost?.total });
+  return { cached };
+}
+function tokens(n: number) {
+  return n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + 'K';
 }
 export function createPiExtension(options: PiOptions = {}) {
   return (pi: Host) => {
@@ -198,6 +203,44 @@ export function createPiExtension(options: PiOptions = {}) {
       identity = '',
       newTurn = false,
       lastAssistant: string | undefined;
+    let panel = false;
+    let noticeKind: '' | 'notice' | 'urgent' = '';
+    let action = '';
+    function refresh(ctx: Host, core: PenroLoop, window = ctx.model?.contextWindow ?? 128000) {
+      const ui = ctx.ui;
+      if (!ui?.setStatus && !(panel && ui?.setWidget)) return;
+      const stats = core.status();
+      const title = `Penro[${core.preset}]`;
+      const input = `${tokens(stats.input ?? 0)}/${tokens(window)}`;
+      const peak = stats.peakInput !== undefined ? ` (peak ${tokens(stats.peakInput)})` : '';
+      const cachePct = stats.cacheHitRate !== undefined ? ` · cache ${Math.round(stats.cacheHitRate * 100)}%` : '';
+      const offload = stats.bash_ingress_offload_count
+        ? `offload ${stats.bash_ingress_offload_count} (-${tokens(stats.bash_ingress_saved_tokens)})`
+        : 'offload 0';
+      const nativeLabel = stats.native_compaction_count > 0
+        ? `⚠ native ${stats.native_compaction_count}`
+        : 'native 0';
+      const tau = stats.policy_tau.toFixed(1);
+      const details =
+        stats.input === undefined && !stats.compaction_count && !stats.bash_ingress_offload_count
+          ? `ready · ${input}`
+          : `${input}${peak} · saved ${tokens(stats.savedTokens)}${cachePct} · compact ${stats.local_compaction_count} · ${nativeLabel} · offload ${stats.bash_ingress_offload_count}`;
+      ui.setStatus?.('penro-loop', `${title} · ${details}${noticeKind ? ' · ' + noticeKind : ''}`);
+      if (!panel || !ui.setWidget) return;
+      const nodes = core.view();
+      const summaries = nodes.filter((node) => node.text !== undefined).length;
+      const logical =
+        stats.logicalInput !== undefined
+          ? ` · logical ~${tokens(stats.logicalInput)} (saved ${tokens(stats.savedTokens)})`
+          : ` · saved ${tokens(stats.savedTokens)}`;
+      const peakPart = stats.peakInput !== undefined ? ` · peak ${tokens(stats.peakInput)}` : '';
+      ui.setWidget('penro-loop', [
+        `${title} · active ${input}${peakPart}${logical}${cachePct}`,
+        `compact ${stats.local_compaction_count} (append ${stats.append_count} · fold ${stats.fold_count} · del ${stats.delete_count}) · ${nativeLabel} · summaries ${summaries} · nodes ${nodes.length} · ${offload}`,
+        `τ=${tau} · offload_q=${stats.offload_q} · miss=${stats.archive_miss_count} · reread=${stats.offload_reread_count} · reqs ${stats.requests}` +
+          (action ? ' · ' + action : ''),
+      ]);
+    }
     function coreFor(ctx: Host, start?: Host) {
       const session =
         ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
@@ -227,7 +270,7 @@ export function createPiExtension(options: PiOptions = {}) {
           const last = entries.findLast((e: Host) => e.sourceEntry?.id && e.messages?.length);
           const parent = last && previousSession(start.previousSessionFile);
           if (parent && existsSync(join(dirFor(parent), 'history.jsonl'))) {
-            const source = new PenroLoop({ session: parent, directory: dirFor(parent), workspace });
+            const source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
             source.fork({
               session,
               directory,
@@ -238,6 +281,8 @@ export function createPiExtension(options: PiOptions = {}) {
         }
         active = new PenroLoop({ ...options, session, directory, workspace, ...settings });
         identity = directory;
+        noticeKind = '';
+        action = '';
         lastAssistant = undefined;
         newTurn = false;
         options.onCore?.(active);
@@ -248,11 +293,20 @@ export function createPiExtension(options: PiOptions = {}) {
       try {
         pi.on(name, fn);
       } catch (error) {
-        if (!['agent_settled', 'message_end', 'turn_end'].includes(name)) throw error;
+        if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown'].includes(name)) throw error;
       }
     }
     on('session_start', (event, ctx) => {
-      coreFor(ctx, event);
+      refresh(ctx, coreFor(ctx, event));
+    });
+    on('model_select', (event, ctx) => {
+      // A model selection can precede session_start, which owns fork initialization.
+      if (active) refresh(ctx, active, event.model?.contextWindow);
+    });
+    on('session_shutdown', (_, ctx) => {
+      panel = false;
+      ctx.ui?.setStatus?.('penro-loop', undefined);
+      ctx.ui?.setWidget?.('penro-loop', undefined);
     });
     on('before_agent_start', (event, ctx) => {
       const core = coreFor(ctx);
@@ -260,28 +314,35 @@ export function createPiExtension(options: PiOptions = {}) {
       return {
         systemPrompt: withContextInstructions(
           event.systemPrompt,
-          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.`,
+          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
+            (core.fidelityContract ? '\n' + core.fidelityContract : ''),
         ),
       };
     });
     on('context', (event, ctx) => {
       const core = coreFor(ctx);
       const messages = exchange(event.messages, core, ctx);
-      const notice = core.buildTransientNotice(newTurn);
+      const transient = core.buildTransientNotice(newTurn);
       newTurn = false;
-      if (notice) messages.push({ role: 'user', content: notice, timestamp: 0 });
+      noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
+      if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
+      refresh(ctx, core);
       return { messages };
     });
     on('message_end', (e, ctx) => {
-      if (e.message?.role !== 'assistant') return;
       const core = coreFor(ctx);
-      observe(core, e.message);
-      lastAssistant = messageKey(e.message);
+      if (e.message?.role === 'assistant') {
+        observe(core, e.message);
+        lastAssistant = messageKey(e.message);
+      }
+      refresh(ctx, core);
     });
     on('turn_end', (e, ctx) => {
       const core = coreFor(ctx);
       if (e.message && messageKey(e.message) !== lastAssistant) observe(core, e.message);
       lastAssistant = undefined;
+      noticeKind = '';
+      refresh(ctx, core);
     });
     on('tool_result', (e, ctx) => {
       const parts = blocks(e),
@@ -290,17 +351,20 @@ export function createPiExtension(options: PiOptions = {}) {
           .map((b) => b.text)
           .join('\n');
       if (!text) return;
-      const saved = coreFor(ctx).maybeOffloadToolOutput({
+      const core = coreFor(ctx);
+      const saved = core.maybeOffloadToolOutput({
         toolName: e.toolName,
         path: e.input?.path,
         command: e.input?.command,
         isError: e.isError,
         text,
       });
-      if (saved)
-        return {
-          content: [{ type: 'text', text: saved.preview }, ...parts.filter((b) => b.type !== 'text')],
-        };
+      if (!saved) return;
+      action = `Offloaded ${tokens(saved.savedTokens)} tokens`;
+      refresh(ctx, core);
+      return {
+        content: [{ type: 'text', text: saved.preview }, ...parts.filter((b) => b.type !== 'text')],
+      };
     });
     on('session_before_compact', (e, ctx) => {
       pendingPrefix = undefined;
@@ -337,21 +401,40 @@ export function createPiExtension(options: PiOptions = {}) {
       );
       const messages = projection(ctx);
       if (messages) exchange(messages, core, ctx);
+      noticeKind = '';
+      action = 'Native compaction';
+      ctx.ui?.notify?.(
+        `Penro Loop: host native compaction ran (#${core.status().native_compaction_count}); worth checking /penro status.`,
+        'info',
+      );
+      refresh(ctx, core);
     });
     on('agent_settled', (_, ctx) => {
       const messages = projection(ctx);
-      if (messages) exchange(messages, coreFor(ctx), ctx);
+      const core = coreFor(ctx);
+      if (messages) exchange(messages, core, ctx);
+      noticeKind = '';
+      refresh(ctx, core);
     });
     pi.registerCommand?.('penro', {
-      description: 'Penro Loop status or preset paper-v1',
+      description: 'Penro Loop status, panel on|off or preset latest|paper-v1|experimental',
       handler: async (args: string, ctx: Host) => {
         const cmd = args.trim();
-        const message =
-          cmd === 'preset paper-v1'
-            ? 'Penro Loop preset paper-v1 active'
-            : !cmd || cmd === 'status'
-              ? 'Penro Loop ' + JSON.stringify(coreFor(ctx).status())
-              : 'Usage: /penro status | /penro preset paper-v1';
+        const core = coreFor(ctx);
+        let message = 'Usage: /penro status | /penro panel on|off | /penro preset latest|paper-v1|experimental';
+        const value = cmd.split(/\s+/)[1];
+        if (!cmd || cmd === 'status') message = 'Penro Loop ' + JSON.stringify(core.status());
+        else if (/^(panel|widget)\s+(on|off)$/.test(cmd)) {
+          panel = value === 'on';
+          if (!panel) ctx.ui?.setWidget?.('penro-loop', undefined);
+          refresh(ctx, core);
+          message = 'Penro Loop panel ' + value;
+        } else if (/^preset\s+\S+$/.test(cmd) &&
+          (value === 'latest' || value === 'paper-v1' || value === 'vnext' || value === 'experimental')) {
+          core.setPreset(value);
+          refresh(ctx, core);
+          message = 'Penro Loop preset ' + core.preset + ' active';
+        }
         ctx.ui?.notify?.(message, 'info');
         return message;
       },
@@ -378,6 +461,10 @@ export function createPiExtension(options: PiOptions = {}) {
         }
         if (args.action !== 'replace' || 'queries' in args) throw Error('Invalid penro_context action');
         const result = core.replace(args.changes, callId);
+        noticeKind = '';
+        const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
+        action = isCorrection ? 'Correction' : result.receipt.replace(/\s+/g, ' ').slice(0, 40);
+        refresh(ctx, core);
         return {
           content: [{ type: 'text', text: result.receipt }],
           details: { status: 'replaced', commit: result.commit },

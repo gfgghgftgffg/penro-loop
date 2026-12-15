@@ -22,7 +22,7 @@ for (const modern of [true, false])
         ? { model: { id: 'some-model', contextWindow: 128000, cost: { input: 4, cacheRead: 1, output: 10 } } }
         : {}),
     };
-    createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c), tokenEstimator: (s) => s.length })({
+    createPiExtension({ preset: 'latest', agentDir: o.workspace, onCore: (c) => (core = c), tokenEstimator: (s) => s.length })({
       on: (name: string, fn: Function) => {
         hooks[name] = fn;
       },
@@ -34,7 +34,11 @@ for (const modern of [true, false])
     });
     const fire = (name: string, e: any = {}) => hooks[name](e, ctx);
     fire('session_start');
+    await command.handler('panel on', ctx);
+    await command.handler('widget off', ctx);
     assert.match(fire('before_agent_start', { systemPrompt: 'base' }).systemPrompt, /base[\s\S]*Penro Loop/);
+    const registered = tool.parameters;
+    assert.equal(Object.getOwnPropertyDescriptor(tool, 'parameters')?.get, undefined);
     assert.equal(tool.name, 'penro_context');
     assert.doesNotMatch(JSON.stringify(tool.parameters), /"(oneOf|const|not)":/);
     assert.deepEqual(tool.parameters.properties.changes.items.properties.text, {
@@ -95,9 +99,159 @@ for (const modern of [true, false])
     fire('session_compact');
     fire('agent_settled');
     assert.equal(core.status().native_compaction_count, 1);
-    assert.match(await command.handler('status', ctx), /paper-v1/);
+    assert.match(await command.handler('status', ctx), /latest/);
     assert.match(await command.handler('preset paper-v1', ctx), /active/);
+    assert.equal(core.status().policy_core, 'paper-v1');
+    assert.equal(tool.parameters, registered);
+    for (const field of ['correction', 'override']) {
+      const item = registered.properties.changes.items;
+      assert.equal(item.properties[field].type, 'boolean');
+      assert.ok(!item.required.includes(field));
+      const change = { start_id: core.view()[0].id, text: 'new', [field]: true };
+      messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: field, name: tool.name,
+        arguments: { action: 'replace', changes: [change] } }] });
+      await assert.rejects(tool.execute(field, { action: 'replace', changes: [change] }, null, null, ctx), /Invalid range/);
+      messages.pop();
+    }
+    assert.match(await command.handler('preset experimental', ctx), /experimental active/);
+    assert.equal(core.status().policy_core, 'experimental');
+    assert.match(await command.handler('preset latest', ctx), /latest active/);
+    assert.equal(tool.parameters, registered);
+    assert.equal(core.status().requests, 1);
+    fire('session_shutdown');
   });
+test('Pi footer and optional panel follow the session without recording usage twice', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  const statuses: (string | undefined)[] = [];
+  const widgets: (string[] | undefined)[] = [];
+  const notifications: { text: string; level?: string }[] = [];
+  let core!: PenroLoop, command: any, tool: any;
+  const messages: any[] = [
+    { role: 'assistant', content: 'old facts' },
+    { role: 'user', content: 'latest request' },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+    model: { contextWindow: 128000 },
+    ui: {
+      setStatus(key: string, text?: string) {
+        assert.equal(key, 'penro-loop');
+        if (text !== undefined) assert.doesNotMatch(text, /[\r\n]/);
+        statuses.push(text);
+      },
+      setWidget(key: string, lines?: string[]) {
+        assert.equal(key, 'penro-loop');
+        if (lines) {
+          assert.equal(lines.length, 3);
+          for (const line of lines) assert.doesNotMatch(line, /[\r\n]/);
+        }
+        widgets.push(lines);
+      },
+      notify: (text: string, level?: string) => notifications.push({ text, level }),
+    },
+  };
+  createPiExtension({
+    preset: 'latest', agentDir: o.workspace, onCore: c => core = c, tokenEstimator: s => s.length,
+  })({
+    on: (name: string, handler: Function) => hooks[name] = handler,
+    registerTool: (value: unknown) => tool = value,
+    registerCommand: (_: string, value: unknown) => command = value,
+  });
+  const run = (args: string) => command.handler(args, ctx);
+  const status = () => statuses.at(-1)!;
+  const panel = () => widgets.at(-1)!;
+  hooks.session_start({}, ctx);
+  assert.equal(status(), 'Penro[latest] · ready · 0/128K');
+  assert.equal(widgets.length, 0);
+  await run('panel on');
+  assert.match(panel()[2], /τ=.*offload_q=.*miss=0.*reread=0.*reqs 0/);
+  ctx.model.contextWindow = 256000;
+  hooks.model_select({ model: ctx.model }, ctx);
+  assert.match(status(), /0\/256K/);
+  assert.match(panel()[0], /active 0\/256K/);
+  hooks.context({ messages }, ctx);
+  assert.match(panel()[1], /summaries 0 · nodes 2/);
+  const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: 'summary' }] };
+  const message = {
+    role: 'assistant', content: [{ type: 'toolCall', name: tool.name, id: 'edit', arguments: args }],
+    usage: { input: 40100, cacheRead: 2000, output: 30 },
+  };
+  messages.push(message);
+  hooks.message_end({ message }, ctx);
+  assert.match(status(), /42\.1K\/256K \(peak 42\.1K\) · saved 0 · cache 5% · compact 0 · native 0 · offload 0/);
+  assert.match(panel()[0], /peak 42\.1K · logical ~42\.1K \(saved 0\) · cache 5%/);
+  const response = await tool.execute('edit', args, null, null, ctx);
+  assert.match(status(), /compact 1 · native 0/);
+  assert.match(panel()[1], /compact 1 \(append 1 · fold 0 · del 0\) · native 0 · summaries 1/);
+  assert.match(panel()[2], /Replaced/);
+  messages.push({ role: 'toolResult', toolCallId: 'edit', content: response.content });
+  const beforeTurn = statuses.length;
+  hooks.turn_end({ message }, ctx);
+  assert.equal(statuses.length, beforeTurn + 1);
+  assert.equal(core.status().requests, 1);
+  assert.match(panel()[0], /cache 5%/);
+  hooks.tool_result({ toolName: 'bash', content: [{ type: 'text', text: 'x'.repeat(40000) }] }, ctx);
+  assert.match(status(), /saved [1-9][\d.]*K.*offload 1/);
+  assert.match(panel()[0], /logical ~[5-9][\d.]*K \(saved [1-9][\d.]*K\)/);
+  assert.match(panel()[1], /offload 1 \(-[1-9][\d.]*K\)/);
+  hooks.session_compact({}, ctx);
+  assert.match(status(), /compact 1 · ⚠ native 1/);
+  assert.match(panel()[1], /⚠ native 1/);
+  assert.equal(notifications.at(-1)?.level, 'info');
+  assert.match(notifications.at(-1)!.text, /host native compaction ran \(#1\)/);
+  const beforeSettled = widgets.length;
+  hooks.agent_settled({}, ctx);
+  assert.equal(widgets.length, beforeSettled + 1);
+  await run('preset paper-v1');
+  assert.match(status(), /Penro\[paper-v1\] · 42\.1K\/256K \(peak 42\.1K\)/);
+  assert.match(panel()[0], /paper-v1/);
+  assert.equal(await run('status'), notifications.at(-1)?.text);
+  await run('panel off');
+  assert.equal(widgets.at(-1), undefined);
+  const disabled = widgets.length;
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input_tokens: 1234 } } }, ctx);
+  assert.match(status(), /1\.2K\/256K \(peak 42\.1K\)/);
+  assert.equal(widgets.length, disabled);
+  await run('widget on');
+  assert.match(panel()[0], /peak 42\.1K/);
+  assert.match(panel()[2], /reqs 2/);
+  hooks.session_shutdown({}, ctx);
+  assert.equal(statuses.at(-1), undefined);
+  assert.equal(widgets.at(-1), undefined);
+});
+
+test('Pi footer alone reflects transient notices on a host without newer hooks', (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  const statuses: string[] = [];
+  const ctx = {
+    cwd: o.workspace,
+    model: { contextWindow: 80000 },
+    ui: { setStatus: (_: string, text: string) => statuses.push(text) },
+  };
+  createPiExtension({ agentDir: o.workspace, tokenEstimator: s => s.length })({
+    on(name: string, handler: Function) {
+      if (['model_select', 'session_shutdown', 'message_end'].includes(name)) throw Error('unsupported');
+      hooks[name] = handler;
+    },
+    registerTool: () => {},
+  });
+  const messages = [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'b'.repeat(40000), usage: { input: 63000, output: 39 } },
+    { role: 'user', content: 'c' },
+  ];
+  hooks.session_start({}, ctx);
+  hooks.turn_end({ message: messages[1] }, ctx);
+  const result = hooks.context({ messages }, ctx);
+  assert.match(result.messages.at(-1).content, /<penro_notice>/);
+  assert.match(statuses.at(-1)!, /63K\/80K \(peak 63K\).* · (?:notice|urgent)$/);
+  hooks.session_compact({}, ctx);
+  assert.doesNotMatch(statuses.at(-1)!, /(?:notice|urgent)/);
+});
+
 test('phantom length only for small interrupted replies with real headroom', () => {
   const message = { role: 'assistant', content: [], stopReason: 'length' };
   assert.ok(phantomLengthThreshold([message], 128000));
@@ -216,3 +370,74 @@ test('Pi refreshes model, prices and capacity while keeping learned session stat
   assert.equal(core.status().offload_reread_count, 1);
   assert.ok(core.status().offload_q > learned.offload_q);
 });
+
+test('Pi appends a factual correction without rewriting the prefix or recording a compaction', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop, tool: any;
+  const messages: any[] = [
+    { role: 'assistant', content: 'Rows counted: 42.' },
+    { role: 'user', content: 'Confirm the count.' },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+  };
+  createPiExtension({
+    agentDir: o.workspace, preset: 'experimental', fidelityContract: true,
+    onCore: c => core = c, tokenEstimator: s => s.length,
+  })({
+    on: (name: string, handler: Function) => hooks[name] = handler,
+    registerTool: (value: unknown) => tool = value,
+  });
+  const prompt = hooks.before_agent_start({}, ctx).systemPrompt;
+  assert.ok(prompt.endsWith(core.fidelityContract!));
+  const project = () => hooks.context({ messages }, ctx).messages;
+  project();
+  const [summary] = core.replace([{ start_id: core.view()[0].id, text: '41 rows' }]).messages;
+  const prefix = project();
+  const args = { action: 'replace', changes: [{ start_id: summary.id, text: '42 rows', correction: true }] };
+  messages.push({ role: 'assistant', content: [{ type: 'toolCall', name: tool.name, id: 'fix', arguments: args }] });
+  const statuses: string[] = [];
+  const ui = { setStatus: (_: string, text: string) => statuses.push(text) };
+  const response = await tool.execute('fix', args, null, null, { ...ctx, ui });
+  assert.match(statuses.at(-1)!, /compact 1/);
+  messages.push({ role: 'toolResult', toolCallId: 'fix', content: response.content });
+  const next = project();
+  assert.deepEqual(next.slice(0, prefix.length), prefix);
+  assert.match(next.at(-2).content, /Correction.*42 rows/);
+  assert.match(next.at(-1).content, /penro_receipt/);
+  assert.equal(core.status().compaction_count, 1);
+});
+
+for (const preset of ['latest', 'paper-v1'] as const)
+  test('Pi forwards tool failures and preserves ' + preset + ' access counting', (t) => {
+    const o = session(t);
+    const hooks: Record<string, Function> = {};
+    const messages: unknown[] = [];
+    let core!: PenroLoop;
+    const ctx = { cwd: o.workspace, sessionManager: { getSessionId: () => o.session } };
+    createPiExtension({ preset, agentDir: o.workspace, onCore: c => core = c, tokenEstimator: s => s.length })({
+      on: (name: string, fn: Function) => hooks[name] = fn,
+      registerTool() {}, registerCommand() {},
+    });
+    hooks.session_start({}, ctx);
+    const saved = core.maybeOffloadToolOutput({ toolName: 'bash', text: 'x'.repeat(50000) })!;
+    const history = core.archive + '/history.txt';
+    function invoke(name: string, args: object, isError = false) {
+      const id = String(messages.length);
+      messages.push(
+        { role: 'assistant', content: [{ type: 'toolCall', id, name, arguments: args }] },
+        { role: 'toolResult', toolCallId: id, isError, content: [{ type: 'text', text: isError ? 'failed' : 'ok' }] },
+      );
+      hooks.context({ messages }, ctx);
+      const status = core.status();
+      return [status.archive_miss_count, status.offload_reread_count];
+    }
+    const paper = preset === 'paper-v1';
+    assert.deepEqual(invoke('read', { path: history }, true), paper ? [1, 0] : [0, 0]);
+    assert.deepEqual(invoke('read', { path: saved.file }, true), paper ? [1, 1] : [0, 0]);
+    assert.deepEqual(invoke('bash', { command: 'echo ' + history }), paper ? [2, 1] : [0, 0]);
+    assert.deepEqual(invoke('bash', { command: 'echo ok && cat ' + saved.file }), paper ? [2, 1] : [0, 1]);
+    assert.deepEqual(invoke('grep', { path: history, pattern: 'fact' }), paper ? [3, 1] : [1, 1]);
+  });

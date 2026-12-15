@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { currentIds, type Node, type State } from './messages.ts';
@@ -22,15 +22,19 @@ export class Storage {
   private liveHistory: Live[] = [];
   private active: string | undefined;
   private sequence = 0;
+  private lastVersion = 0;
 
   constructor(directory: string) {
     this.directory = resolve(directory);
-    mkdirSync(this.directory, { recursive: true });
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const file = join(this.directory, 'history.jsonl');
-    if (existsSync(file))
+    if (existsSync(file) || !readdirSync(this.directory).length) chmodSync(this.directory, 0o700);
+    if (existsSync(file)) {
+      chmodSync(file, 0o600);
       for (const line of readFileSync(file, 'utf8').split('\n')) {
         if (line) this.accept(JSON.parse(line));
       }
+    }
     if (this.live && !existsSync(join(this.directory, 'active.json'))) this.publishCache(this.live.session);
   }
 
@@ -38,8 +42,10 @@ export class Storage {
     this.sequence++;
     if (event.kind === 'fact') this.facts.set(event.key, event.node);
     else if (event.kind === 'original') this.originals.set(event.id, event.key);
-    else if (event.kind === 'version') this.saved.set(event.value.id, event.value);
-    else if (event.kind === 'adopt') this.active = event.version;
+    else if (event.kind === 'version') {
+      this.saved.set(event.value.id, event.value);
+      this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
+    } else if (event.kind === 'adopt') this.active = event.version;
     else {
       this.live = event.value;
       this.liveHistory.push(event.value);
@@ -47,7 +53,7 @@ export class Storage {
   }
 
   private appendEvent(event: Event): void {
-    appendFileSync(join(this.directory, 'history.jsonl'), JSON.stringify(event) + '\n');
+    appendFileSync(join(this.directory, 'history.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 });
     this.accept(structuredClone(event));
   }
 
@@ -105,14 +111,13 @@ export class Storage {
     };
     const text = JSON.stringify(value, null, 2) + '\n',
       file = join(this.directory, 'active.json');
-    if (!existsSync(file) || readFileSync(file, 'utf8') !== text) writeFileSync(file, text);
+    if (!existsSync(file) || readFileSync(file, 'utf8') !== text) writeFileSync(file, text, { mode: 0o600 });
   }
 
   commit(candidate: State, _summaries: Node[], _message = 'Replace context'): string {
     const { nodes, commit, ...meta } = candidate;
     const refs = Object.fromEntries(Object.entries(nodes).map(([id, node]) => [id, this.remember(node)]));
-    const largest = Math.max(0, ...[...this.saved.keys()].map((id) => Number(id.slice(1))));
-    const id = `v${String(largest + 1).padStart(6, '0')}`;
+    const id = `v${String(this.lastVersion + 1).padStart(6, '0')}`;
     this.appendEvent({
       kind: 'version',
       value: { id, parent: this.active, meta: structuredClone(meta), refs },
@@ -130,17 +135,11 @@ export class Storage {
   readVersion(commit: string): State {
     const version = this.saved.get(commit);
     if (!version) throw new Error(`Unknown saved version: ${commit}`);
-    const nodes = this.originalNodes();
-    for (const [id, key] of Object.entries(version.refs)) {
-      const node = this.facts.get(key)!;
-      if (node.text !== undefined || !nodes[id]) nodes[id] = structuredClone(node);
-    }
-    const state: State = { ...structuredClone(version.meta), nodes, commit };
-    for (const id of currentIds(state)) {
-      const key = version.refs[id];
-      if (key) state.nodes[id] = structuredClone(this.facts.get(key)!);
-    }
-    return state;
+    // Only load revisions captured by this snapshot. Live originals belong to load().
+    const nodes = Object.fromEntries(
+      Object.entries(version.refs).map(([id, key]) => [id, structuredClone(this.facts.get(key)!)]),
+    );
+    return { ...structuredClone(version.meta), nodes, commit };
   }
 
   private chain(commit?: string): string[] {
@@ -176,23 +175,23 @@ export class Storage {
     throw new Error(`No historical message position: ${id}`);
   }
 
-  seed(state: State): string {
-    if (state.origin?.commit) {
-      const parent = new Storage(state.origin.directory);
-      for (const versionId of parent.chain(state.origin.commit)) {
-        const version = parent.saved.get(versionId)!;
-        for (const key of Object.values(version.refs)) {
-          if (!this.facts.has(key)) this.appendEvent({ kind: 'fact', key, node: parent.facts.get(key)! });
-        }
-        this.appendEvent({ kind: 'version', value: structuredClone(version) });
-      }
-      // Keep the selected parent's past, not its later versions.
-      this.appendEvent({ kind: 'adopt', version: state.origin.commit });
+  seed(state: State, parent: Storage): string {
+    if (this.sequence || existsSync(join(this.directory, 'history.txt')))
+      throw Error('Fork destination is not empty');
+    // A fact in the log is readable even when no visible version refers to it.
+    // Write only selected revisions, then retain ancestors wholly contained in them.
+    for (const node of Object.values(state.nodes)) this.remember(node);
+    for (const id of parent.chain(state.origin?.commit)) {
+      const version = parent.saved.get(id)!;
+      if (!Object.values(version.refs).every((key) => this.facts.has(key))) continue;
+      this.appendEvent({ kind: 'version', value: { ...version, parent: this.active } });
+      this.appendEvent({ kind: 'adopt', version: id });
     }
     this.append(
       state,
       Object.values(state.nodes).filter((node) => node.messages),
     );
+    this.lastVersion = parent.lastVersion;
     const commit = this.commit(state, [], 'Start historical conversation');
     this.activate(commit);
     return commit;

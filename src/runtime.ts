@@ -130,6 +130,27 @@ export class Runtime {
     return this.view();
   }
 
+  /** Anchor the correction at the current tail, leaving earlier summaries byte-for-byte intact. */
+  appendCorrection(target: string, text: string, callId?: string) {
+    const tail = this.view().at(-1);
+    if (!tail) throw Error('No correction anchor');
+    const body = `Correction to ${target}: ${text}`;
+    // A hosted correction consumes only its own pending call.
+    if (callId) return this.replace([
+      { start_id: tail.id, end_id: '@end', replacement_markdown: body },
+    ], undefined, callId);
+    if (!tail.complete) throw Error('Finish pending tools before correcting a summary');
+    const candidate = structuredClone(this.state);
+    const id = this.nextSummaryId(0);
+    const node: Node = { id, text: body, complete: true, sources: [] };
+    candidate.nodes[id] = node;
+    const edit = { sources: [tail.id], replacement: id, order: candidate.nextId++, insertAfter: true };
+    candidate.edits.push(edit);
+    const commit = this.storage.commit(candidate, [node]);
+    this.adopt(commit);
+    return { messages: this.view(), commit, changes: [edit] };
+  }
+
   replace(
     changes: Change[],
     omittedCall?: string,
@@ -405,7 +426,6 @@ export class Runtime {
       },
     };
     const storage = new Storage(options.directory);
-    if (storage.load(options.session).nextId !== 1) throw Error('Fork destination is not empty');
-    storage.seed(child);
+    storage.seed(child, this.storage);
   }
 }
