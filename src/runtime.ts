@@ -1,0 +1,411 @@
+import { readFileSync } from 'node:fs';
+import { replacementReceipt } from './prompts.ts';
+import { resolve } from 'node:path';
+import {
+  currentIds,
+  groupMessages,
+  messageIdentity,
+  messageSlices,
+  isComplete,
+  selectRange,
+  sourceMessages,
+  type Edit,
+  type Message,
+  type Node,
+  type State,
+} from './messages.ts';
+import { Storage } from './storage.ts';
+import { readPoint, retainedState, type HistoryPoint } from './history.ts';
+
+export interface Change {
+  start_id: string;
+  end_id: string;
+  replacement_file?: string | null;
+  replacement_markdown?: string;
+}
+
+export class Runtime {
+  readonly storage: Storage;
+  nextSummaryId(offset: number) {
+    return `x${String(this.state.nextId + offset).padStart(6, '0')}`;
+  }
+  private state: State;
+  private readonly workspace: string;
+
+  constructor(session: string, directory: string, workspace: string) {
+    this.storage = new Storage(directory);
+    this.state = this.storage.load(session);
+    this.workspace = workspace;
+  }
+
+  /** Host supplies its current messages, with stable message identities. */
+  sync(messages: Message[]): Node[] {
+    const excluded = new Set(this.state.origin?.excludedParts ?? []);
+    const pendingExcluded = new Set<string>();
+    messages = messages.flatMap(messageSlices).filter((message) => {
+      const call = message.calls?.[0];
+      if (call) {
+        if (excluded.has(messageIdentity(message))) {
+          pendingExcluded.add(call);
+          return false;
+        }
+        pendingExcluded.delete(call);
+      }
+      return !(message.resultFor && pendingExcluded.delete(message.resultFor));
+    });
+    const known = new Map(
+      Object.values(this.state.nodes)
+        .filter((node) => node.messages)
+        .map((node) => [JSON.stringify(node.messages), node.id]),
+    );
+    const hidden = new Set(
+      this.view()
+        .filter((node) => node.text !== undefined)
+        .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
+    );
+    this.state.edits
+      .filter((edit) => edit.replacement === null)
+      .forEach((edit) => {
+        edit.sources.forEach((id) =>
+          sourceMessages(this.state, id).forEach((message) => hidden.add(messageIdentity(message))),
+        );
+      });
+    const hiddenGroups = new Map(
+      Object.values(this.state.nodes)
+        .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
+        .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
+    );
+    const base: string[] = [];
+    const added: Node[] = [];
+    const covered = new Set(
+      messages
+        .filter((m) => m.replacement)
+        .flatMap((m) => sourceMessages(this.state, m.replacement!).map(messageIdentity)),
+    );
+    for (const group of groupMessages(
+      messages.flatMap(messageSlices).filter((m) => m.replacement || !covered.has(messageIdentity(m))),
+      new Set(Object.keys(this.state.receipts ?? {})),
+    )) {
+      if (group[0].replacement) {
+        base.push(group[0].replacement);
+        continue;
+      }
+      const key = JSON.stringify(group);
+      let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
+      if (!id) {
+        const prefix = this.state.base
+          .map((key) => this.state.nodes[key])
+          .find(
+            (node) =>
+              node.messages &&
+              !node.complete &&
+              node.messages.length < group.length &&
+              node.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i])),
+          );
+        if (prefix) {
+          id = prefix.id;
+          this.state.nodes[id] = {
+            id,
+            messages: structuredClone(group),
+            sources: [],
+            complete: isComplete(group),
+          };
+          added.push(this.state.nodes[id]);
+        }
+      }
+      if (!id) {
+        id = `r${String(this.state.nextId++).padStart(6, '0')}`;
+        this.state.nodes[id] = {
+          id,
+          messages: structuredClone(group),
+          sources: [],
+          complete: isComplete(group),
+        };
+        added.push(this.state.nodes[id]);
+      }
+      base.push(id);
+    }
+    this.state.base = base;
+    this.storage.append(this.state, added);
+    return this.view();
+  }
+
+  replace(
+    changes: Change[],
+    omittedCall?: string,
+    activeCall?: string,
+    receiptSuffix = '',
+    rejectIdenticalSummary = false,
+    explicitPreparation?: boolean,
+  ): { messages: Node[]; commit: string; changes: Edit[] } {
+    const candidate = this.prepare(
+      changes,
+      undefined,
+      omittedCall,
+      activeCall,
+      receiptSuffix,
+      rejectIdenticalSummary,
+      explicitPreparation,
+    );
+    this.adopt(candidate.commit);
+    return { messages: this.view(), commit: candidate.commit, changes: candidate.changes };
+  }
+
+  prepare(
+    changes: Change[],
+    hostKey?: string,
+    omittedCall?: string,
+    activeCall?: string,
+    receiptSuffix = '',
+    rejectIdenticalSummary = false,
+    explicitPreparation?: boolean,
+  ): { messages: Node[]; commit: string; changes: Edit[] } {
+    if (!changes.length)
+      throw new Error(
+        'Replacement not applied: changes is empty. Provide at least one change. Current context unchanged.',
+      );
+    const current = currentIds(this.state);
+    // The executing replacement is the sole permitted incomplete endpoint. No sibling
+    // business call may be swallowed to make a tool block appear complete.
+    const tail = current.at(-1);
+    if (activeCall) {
+      if (!changes.some((change) => change.end_id === '@end')) {
+        throw new Error(
+          'Replacement not applied: include a range ending at @end, including this replacement call. Current context unchanged.',
+        );
+      }
+      const messages = tail ? this.state.nodes[tail].messages : undefined;
+      if (
+        !messages ||
+        messages.length !== 1 ||
+        messages[0].calls?.length !== 1 ||
+        messages[0].calls[0] !== activeCall ||
+        this.state.nodes[tail!].complete
+      ) {
+        throw new Error(
+          'Replacement not applied: execute penro_context alone after other tools finish; its current call must be the last message. Current context unchanged.',
+        );
+      }
+    }
+    const used = new Set<string>();
+    const prepared = changes.map((change, index) => {
+      try {
+        const end =
+          change.end_id === '@end'
+            ? activeCall
+              ? tail
+              : current.findLast((id) => this.state.nodes[id].complete)
+            : change.end_id;
+        if (end === undefined)
+          throw new Error(
+            'end_id="@end" has no completed node to select. Only completed nodes in the current index can be replaced.',
+          );
+        const sources = selectRange(current, change.start_id, end);
+        for (const id of sources) {
+          if (used.has(id))
+            throw new Error(
+              `Selected node ${JSON.stringify(id)} also belongs to an earlier change. Choose non-overlapping ranges.`,
+            );
+          if (!this.state.nodes[id].complete && !(activeCall && id === tail && change.end_id === '@end'))
+            throw new Error(
+              `Selected node ${JSON.stringify(id)} is not a complete tool-call/result group. Use find to select complete groups.`,
+            );
+          used.add(id);
+        }
+        const hasFile = change.replacement_file !== undefined;
+        // Some tool clients emit an empty unused string alongside the chosen file.
+        const hasText =
+          change.replacement_markdown !== undefined &&
+          !(hasFile && change.replacement_markdown.trim() === '');
+        if (hasFile === hasText) {
+          throw new Error(
+            hasFile
+              ? 'Both replacement_file and replacement_markdown were supplied. Supply only one.'
+              : 'No replacement input was supplied. Provide replacement_file, replacement_markdown, or replacement_file=null for deletion.',
+          );
+        }
+        let text: string | null;
+        if (hasText) {
+          text = change.replacement_markdown!;
+        } else if (change.replacement_file === null) {
+          text = null;
+        } else {
+          text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+            readFileSync(resolve(this.workspace, change.replacement_file!)),
+          );
+        }
+        if (text !== null && !text.trim()) {
+          const input = hasText
+            ? 'replacement_markdown'
+            : `replacement_file=${JSON.stringify(change.replacement_file)}`;
+          throw new Error(
+            `${input} is empty. Write a nonempty summary, or use replacement_file=null to delete.`,
+          );
+        }
+        return { sources, text };
+      } catch (error) {
+        // Only preparation failures are known to leave the active context unchanged.
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `Replacement not applied (changes[${index}]): ${reason}\nCurrent context unchanged. Current representation: ${resolve(this.storage.directory, 'active.json')}`,
+          { cause: error },
+        );
+      }
+    });
+    if (rejectIdenticalSummary) {
+      const ordinary = prepared.filter((_p, i) => changes[i].end_id !== '@end');
+      const changesContent = ordinary.some(
+        (p) => p.text === null || p.sources.length !== 1 || this.state.nodes[p.sources[0]].text !== p.text,
+      );
+      if (!changesContent)
+        throw new Error(
+          'Replacement not applied: each ordinary change resubmits exactly the same body for a single current summary. No retained content would change; only preparation would be removed. Current context is unchanged. Continue the user task; do not cosmetically rewrite the summary just to bypass this check.',
+        );
+    }
+    const candidate = structuredClone(this.state);
+    if (omittedCall) candidate.omittedCalls = [...(candidate.omittedCalls ?? []), omittedCall];
+    const summaries: Node[] = [];
+    for (const { sources, text } of prepared) {
+      const order = candidate.nextId++;
+      let replacement: string | null = null;
+      if (text !== null) {
+        replacement = `x${String(order).padStart(6, '0')}`;
+        candidate.nodes[replacement] = { id: replacement, text, sources, complete: true, hostKey };
+        summaries.push(candidate.nodes[replacement]);
+      }
+      candidate.edits.push({ sources, replacement, order });
+    }
+    if (activeCall)
+      candidate.receipts = {
+        ...candidate.receipts,
+        [activeCall]:
+          replacementReceipt(
+            candidate.edits.slice(-changes.length),
+            explicitPreparation === undefined ? undefined : changes.length - 1,
+            explicitPreparation === true,
+          ) + receiptSuffix,
+      };
+    const commit = this.storage.commit(candidate, summaries);
+    const saved = this.storage.readVersion(commit);
+    return {
+      messages: currentIds(saved).map((id) => ({ ...saved.nodes[id], commit })),
+      commit,
+      changes: saved.edits.slice(-changes.length),
+    };
+  }
+
+  adopt(commit: string): void {
+    const saved = this.storage.readVersion(commit);
+    // Do not expose a successful edit/receipt if publishing its projection fails.
+    // The commit object already exists; activate it only after publication succeeds.
+    try {
+      this.storage.publish(saved);
+      this.storage.activate(commit);
+    } catch (error) {
+      this.storage.publish(this.state);
+      throw error;
+    }
+    this.state = saved;
+  }
+
+  get receipts(): Readonly<Record<string, string>> {
+    return this.state.receipts ?? {};
+  }
+
+  get omittedCalls(): readonly string[] {
+    return this.state.omittedCalls ?? [];
+  }
+
+  view(): Node[] {
+    return structuredClone(
+      currentIds(this.state).map((id) => {
+        const node = this.state.nodes[id];
+        return node.text === undefined ? node : { ...node, commit: this.state.commit };
+      }),
+    );
+  }
+
+  historicalNode(id: string): Node | undefined {
+    const node = this.state.nodes[id];
+    return node ? structuredClone(node) : undefined;
+  }
+
+  summaryIndex(): { id: string; file: string; sources: string[] }[] {
+    return Object.values(this.state.nodes)
+      .filter((n) => n.text !== undefined)
+      .map((n) => ({ id: n.id, file: `representations/${n.id}.md`, sources: [...n.sources] }));
+  }
+
+  sources(id: string): Message[] {
+    return structuredClone(sourceMessages(this.state, id));
+  }
+
+  replacementFor(hostKey: string): string | undefined {
+    return Object.values(this.state.nodes).find((node) => node.hostKey === hostKey)?.id;
+  }
+
+  /** Map a host-selected region onto whole nodes in the effective list. */
+  project(messages: Message[]): Node[] {
+    const selected = new Set(messages.flatMap(messageSlices).map(messageIdentity));
+    messages
+      .filter((m) => m.replacement)
+      .forEach((m) => {
+        sourceMessages(this.state, m.replacement!).forEach((source) => selected.add(messageIdentity(source)));
+      });
+    return this.view().filter((node) => {
+      const sources = sourceMessages(this.state, node.id);
+      const contains = (message: Message) => selected.has(messageIdentity(message));
+      if (node.messages && sources.some(contains) && !sources.every(contains)) {
+        throw new Error(
+          'Host compaction boundary cuts a contiguous tool block; retain the entire block or select all of it.',
+        );
+      }
+      return node.messages ? sources.every(contains) : sources.some(contains);
+    });
+  }
+
+  history(): string[] {
+    return this.storage.versions();
+  }
+
+  versionOf(id: string): string | undefined {
+    return this.storage.versionAtNode(id, true);
+  }
+
+  at(point: HistoryPoint): Node[] {
+    const state = readPoint(this.state, this.storage, point);
+    return structuredClone(currentIds(state).map((id) => ({ ...state.nodes[id], commit: state.commit })));
+  }
+
+  fork(options: { session: string; directory: string; point: HistoryPoint }): void {
+    const selected = retainedState(readPoint(this.state, this.storage, options.point));
+    const retained = Object.values(selected.nodes).flatMap((node) => node.messages ?? []);
+    const sharedEnvelopes = new Set(retained.map((message) => message.id));
+    const retainedParts = new Set(retained.map(messageIdentity));
+    const excludedParts = new Set(this.state.origin?.excludedParts ?? []);
+    for (const node of Object.values(this.state.nodes))
+      for (const message of node.messages ?? []) {
+        if (
+          sharedEnvelopes.has(message.id) &&
+          message.calls?.length &&
+          !retainedParts.has(messageIdentity(message))
+        ) {
+          excludedParts.add(messageIdentity(message));
+        }
+      }
+    const child: State = {
+      ...selected,
+      session: options.session,
+      origin: {
+        directory: this.storage.directory,
+        session: this.state.session,
+        commit: selected.commit,
+        through: options.point.through,
+        excludedParts: [...excludedParts],
+      },
+    };
+    const storage = new Storage(options.directory);
+    if (storage.load(options.session).nextId !== 1) throw Error('Fork destination is not empty');
+    storage.seed(child);
+  }
+}

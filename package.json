@@ -1,0 +1,68 @@
+{
+  "name": "penro-loop",
+  "version": "1.0.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./integrations/pi.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "files": [
+    "src",
+    "integrations",
+    "skills",
+    "dist/src",
+    "dist/integrations"
+  ],
+  "exports": {
+    ".": "./dist/src/index.js",
+    "./pi": "./dist/integrations/pi.js",
+    "./spi": "./dist/src/spi.js",
+    "./policy": "./dist/src/policy.js"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepare": "node -e \"import('node:module').then(m=>{let t;try{t=m.createRequire(process.cwd()+'/package.json').resolve('typescript/bin/tsc')}catch{return}return import('node:child_process').then(c=>c.execFileSync(process.execPath,[t],{stdio:'inherit'}))})\"",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "verify:paper": "node scripts/verify_paper_v1_invariants.ts"
+  },
+  "dependencies": {
+    "js-tiktoken": "^1.0.21"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "@types/node": "^24.0.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-agent-core": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  }
+}

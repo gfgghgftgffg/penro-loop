@@ -1,0 +1,102 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { session } from './session.ts';
+
+function fixture(t: TestContext) {
+  const { workspace } = session(t);
+  const root = join(workspace, 'package');
+  mkdirSync(root);
+  const write = (name: string, text: string) => writeFileSync(join(root, name), text);
+  write('entry.js', '');
+  mkdirSync(join(root, 'skills'));
+  const manifest = {
+    files: ['entry.js', 'skills'],
+    exports: { '.': './entry.js' },
+    pi: { extensions: ['./entry.js'], skills: ['./skills'] },
+  };
+  write('package.json', JSON.stringify(manifest));
+  write('package-lock.json', JSON.stringify({ packages: { '': {} } }));
+  function run(history = '', args: string[] = [], terms?: string) {
+    return spawnSync('python3', ['-B', '-c', `
+import sys
+from pathlib import Path
+from scripts import security_audit as audit
+audit.ROOT = Path(sys.argv[1]).resolve()
+audit.git = lambda *args: "" if args[0] == "ls-files" else sys.argv[2]
+sys.exit(audit.main(sys.argv[3:]))
+`, root, history, ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, PENRO_AUDIT_DENYLIST_FILE: terms },
+    });
+  }
+  return { root, workspace, run, write, manifest };
+}
+
+test('generic leaks are flagged in files and history without echoing values', (t) => {
+  const { root, run, write } = fixture(t);
+  const clean = '123+person@users.noreply.github.com person@example.com';
+  write('clean', clean + '\n{"tokens":4173}');
+  assert.equal(run(clean).status, 0);
+  const samples = [
+    'sk-' + 'A'.repeat(24),
+    '-----BEGIN ' + 'PRIVATE KEY-----',
+    ...['127', '10', '172.16', '172.31', '192.168', '100.64', '100.127'].map(
+      (prefix) => prefix + (prefix.includes('.') ? '.1.2' : '.0.1.2'),
+    ),
+    ...[4173, 18000, 18999, 8080, 7890, 1080, 11434].map((port) => 'host:' + port),
+    ...['Users', 'home'].map((dir) => '/' + dir + '/person/test'),
+    'person@' + 'private.invalid',
+    'h3Tt9Lw8' + '1VqUAnZ5fG' + 'yEmzC2jXlP467bR',
+  ];
+  write('leaks', samples.join('\n'));
+  symlinkSync('missing', join(root, 'link'));
+  write('.env', '');
+  const result = run(samples.map((s) => '+' + s).join('\n') + '\nnew file mode 120000');
+  assert.equal(result.status, 1);
+  samples.forEach((sample, i) => {
+    assert.ok(result.stderr.includes('leaks:' + (i + 1) + ' ['), result.stderr);
+    assert.ok(result.stderr.includes('history:' + (i + 1) + ' ['), result.stderr);
+    assert.ok(!result.stderr.includes(sample));
+  });
+  assert.match(result.stderr, /link \[symlink\]/);
+  assert.match(result.stderr, /\[artifact\]/);
+  assert.match(result.stderr, /history:\d+ \[symlink\]/);
+});
+
+test('external terms support CLI and environment, reject local files and redact matches', (t) => {
+  const { root, workspace, write, run } = fixture(t);
+  const path = join(workspace, 'terms');
+  writeFileSync(path, 'literal:forbidden-codename-test.1\nsynthetic-[0-9]+\n');
+  write('sample', 'forbidden-codename-testX1');
+  assert.equal(run('', ['--extra-terms', path]).status, 0);
+  write('sample', 'forbidden-codename-test.1');
+  for (const result of [run('+synthetic-42', ['--extra-terms', path]), run('+synthetic-42', [], path)]) {
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /sample:1 \[extra term\]/);
+    assert.match(result.stderr, /history:1 \[extra term\]/);
+    assert.doesNotMatch(result.stderr, /forbidden|synthetic/);
+  }
+  assert.equal(run('', ['--extra-terms', join(root, 'sample')]).status, 2);
+  writeFileSync(path, '[invalid');
+  assert.equal(run('', [], path).status, 2);
+});
+
+test('publication checks validate both manifests and nested registry sources', (t) => {
+  const { run, write, manifest } = fixture(t);
+  const dependencies = { '@earendil-works/pi-ai': '*' };
+  write('package.json', JSON.stringify({
+    ...manifest, dependencies, pi: {}, files: ['missing'], exports: { '.': { import: './missing' } },
+  }));
+  write('package-lock.json', JSON.stringify({
+    packages: { '': { dependencies }, other: { resolved: 'https://registry.npmjs.org.invalid/pkg' } },
+  }));
+  const result = run();
+  assert.equal(result.status, 1);
+  for (const name of ['package.json', 'package-lock.json'])
+    assert.ok(result.stderr.includes(name + ' [host dependency]'));
+  for (const category of ['pi manifest', 'files', 'exports', 'registry'])
+    assert.ok(result.stderr.includes('[' + category + ']'));
+});
