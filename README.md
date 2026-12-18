@@ -1,5 +1,6 @@
 # Penro Loop
 
+[![arXiv](https://img.shields.io/badge/arXiv-2612.27532-b31b1b.svg)](https://arxiv.org/abs/2612.27532)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 Penro Loop keeps long agent sessions within a finite context window. It estimates when summarizing old work will pay off, keeps the current request visible, and stores original messages and large tool outputs on disk for later recovery. Your host keeps its ordered message list and controls model calls.
@@ -65,19 +66,19 @@ The tracker recognizes literal archive paths in custom tool arguments, shell com
 
 ## Headline results
 
-The technical report compares the **frozen policy** under unified commercial API billing. These results predate the changes in `latest`.
+The [paper (arXiv:2612.27532)](https://arxiv.org/abs/2612.27532) compares the **frozen policy** (`v1.0-paper`, preset `paper-v1`) under unified commercial API billing. These results predate the changes in `latest`.
 
 ![Penro Loop Pareto cost-performance frontier](docs/assets/penro-loop-pareto.svg)
 
 | Benchmark and scale | Native (passive) | Billion Context | Penro-Base | Penro Loop |
 | --- | ---: | ---: | ---: | ---: |
-| 128K LongDS-48 (1,554 questions) | 69.05% · $316.18 (35 truncations) | 68.53% · $361.86 | 68.73% · $264.07 | **70.27% · $256.47 (0 truncations)** |
-| 272K Multi-step SWE-6 (38 stages) | 0.773 · $297.15 | 0.805 · $218.16 | 0.787 · $169.83 | **0.893 · $174.59 (0 truncations)** |
-| 1M flagship total (4 runs) | $1,967.25 | $764.28 | $212.79 | **$200.87 (−89.8% vs. Native, beats Native on all 4 runs)** |
-| 1M LongDS-145Q (two runs, correct answers) | 88 / 90 | 91 / 88 | 91 / 101 | **104 / 105 (+16 / +15 vs. Native)** |
-| 272K LongDS-145Q sweetspot (`GPT-6.1 Sol` / `DeepSeek-V4.1-Flash (1017)`) | 96 ($49.29, 15.77h) / 56 ($1.96, 2.50h) | 77 / 55 | 89 / 45 | **107 ($10.90, 2.99h, 5.27× faster) / 60 ($0.72, 1.11h, 2.25× faster)** |
+| 128K LongDS-48 (1,554 questions) | 69.0% · 100% (35 native summaries) | 68.5% · 114% | 68.7% · 84% | **70.3% · 81% (−19%, 0 native summaries)** |
+| 272K Multi-step SWE-6 (38 stages) | 0.773 · 100% | 0.805 · 73% | 0.787 · 57% | **0.893 · 59% (−41%, 0 native summaries)** |
+| 1M primary-model total (4 runs) | 100% | 39% | 11% | **10% (−90% vs. Native, beats Native on all 4 runs)** |
+| 1M LongDS-145Q (`GPT-6 Astra` / `GPT-6.1 Sol`, correct of 145) | 88 / 90 | 91 / 88 | 91 / 101 | **104 (−93% cost) / 105 (−86% cost)** |
+| 272K LongDS-145Q sweetspot (`GPT-6.1 Sol` / `DeepSeek-V4.1-Flash (1017)`) | 96 (16.9 h) / 56 (3.5 h) | 77 / 55 | 89 / 45 | **107 (3.8 h, 4.5× faster, 22% cost) / 60 (1.9 h, 1.8× faster, 37% cost)** |
 
-Across five paired 145Q cross-window runs, Penro Loop finishes **1.36×–5.40× faster** in wall-clock time than passive Native (**3.62×–5.40× faster** on flagship and mid-tier models), establishing `272K` as a practical accuracy–cost–speed sweetspot.
+Across five matched 145Q cross-window pairs (including model calls, tool execution, and in-run waits while excluding restart gaps after interruptions), Penro Loop finishes faster in four of five pairs—**3.1×–4.7× faster** on primary models (`GPT-6 Astra` and `GPT-6.1 Sol`) and **1.8× faster** on `DeepSeek-V4.1-Flash (1017)` at 272K—while peaking in data-analysis accuracy at `272K` on both models evaluated across all three windows.
 
 ![Penro Loop cross-window sweetspot and wall-clock speedup](docs/assets/penro-loop-sweetspot-speedup.svg)
 
@@ -108,4 +109,16 @@ Changes without direct live LLM validation are kept out of the default `latest` 
 
 ## Citation
 
-*Penro Loop: The Endless Ascent Inside a Finite Context Window*. Technical report. [Code and reproduction artifacts](https://github.com/muzhi-xie/penro-loop). Formal citation metadata is pending the arXiv release.
+If you use Penro Loop in your research or engineering work, please cite:
+
+- Xiangjin Xie. *Penro Loop: The Endless Ascent Inside a Finite Context Window*. [arXiv:2612.27532](https://arxiv.org/abs/2612.27532), 2026.
+
+```bibtex
+@article{xie2026penroloop,
+  title   = {Penro Loop: The Endless Ascent Inside a Finite Context Window},
+  author  = {Xiangjin Xie},
+  journal = {arXiv preprint arXiv:2612.27532},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.27532}
+}
+```
