@@ -27,10 +27,16 @@
       "./skills"
     ]
   },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "files": [
     "src",
     "integrations",
     "skills",
+    "cordis.patch.yml",
     "dist/src",
     "dist/integrations",
     "docs/assets",
@@ -41,11 +47,13 @@
   "exports": {
     ".": "./dist/src/index.js",
     "./pi": "./dist/integrations/pi.js",
+    "./dsh": "./dist/integrations/dsh.js",
     "./spi": "./dist/src/spi.js",
     "./policy": "./dist/src/policy.js"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.18.0",
+    "dsh": ">=0.3.0-rc.4"
   },
   "scripts": {
     "build": "tsc",

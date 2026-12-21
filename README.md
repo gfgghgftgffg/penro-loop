@@ -16,7 +16,8 @@ Penro Loop requires two host capabilities to deliver its verified economics and 
 | Tier, host class & representative hosts | Status | How to use | Requirements & trade-offs | How to exit |
 | --- | --- | --- | --- | --- |
 | **Tier 1 · Native extension (Pi)**<br>Open-hook coding harness (`pi-coding-agent`) | **Available** | `pi install git:github.com/muzhi-xie/penro-loop` and run `/reload`. | Private local archive per session; zero proxy overhead, full KV-cache alignment, and exact provider `usage`. | Disable or uninstall at any time—Pi keeps its append-only log and disk archives remain plain readable files. Mid-session **freeze mode** (keep existing summaries, pass new turns through untouched) is **in progress**. |
-| **Tier 1 · Native extension (other open-hook hosts)**<br>Hosts with native pre-request message & usage hooks (e.g. `dsh`, OpenCode) | **In progress** | Native adapters built on `penro-loop/spi` (no proxy needed). | Uses each host’s native lifecycle hooks with zero protocol translation overhead. | Native disable/uninstall returns to host append-only logs; mid-session **freeze mode** planned alongside each adapter. |
+| **Tier 1 · Native extension (DeepSeek Harness)**<br>Open-hook Cordis harness (`@deepseek-ai/dsh` `>=0.3.0-rc.4`) | **Available (beta)** | `dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git` (or `dsh plugin add ./penro-loop` from a checkout). | Native Cordis bundle (`penro-loop/dsh`) using DSH’s own `surfaceOp` replacement log, `agent/pre-step`, `tools/post-execute`, and `/penro` commands; zero proxy overhead and zero runtime host dependencies. | **Native freeze & uninstall**: run `/penro freeze` to keep existing summaries active while passing new turns through untouched, or `dsh plugin remove penro-loop` at any time—existing DSH surface summaries stay valid and raw logs remain append-only. |
+| **Tier 1 · Native extension (other open-hook hosts)**<br>Hosts with native pre-request message & usage hooks (e.g. OpenCode) | **In progress** | Native adapters built on `penro-loop/spi` (no proxy needed). | Uses each host’s native lifecycle hooks with zero protocol translation overhead. | Native disable/uninstall returns to host append-only logs; mid-session **freeze mode** planned alongside each adapter. |
 | **Tier 1 · Custom agent / SPI**<br>Any custom agent loop or SDK via `penro-loop/spi` | **Available** | Call `sync()` / `renderMessages()` before each provider request and `recordUsage()` after each response. | Host maintains stable message IDs, ordered history, and per-response `usage` reporting. | **Native freeze supported**: stop emitting notices and `replace` calls while keeping existing rendered summaries; remove SPI calls to return to raw history. |
 | **Tier 2 · Local API proxy + MCP**<br>External-API hosts accepting a custom `base_url` and MCP tools (e.g. Claude Code, Codex API / custom provider) | **In progress** | Point the host’s custom API `base_url` to the local Penro proxy paired with its MCP server. | Requires API key / BYOK / custom `base_url` (never intercepts closed OAuth subscription routes or mutates host databases); disable or raise host auto-compaction to avoid double compaction; Responses API runs in stateless `input[]` mode. | **Freeze pass-through (`freeze`, planned)**: keep existing fold mappings active (preventing full-history bounce-back) while passing all new turns through untouched; restore default `base_url` once the session finishes. |
 | **Tier 3 · Append-only Skill / Plugin hosts**<br>Closed subscription routes whose Skill / MCP / Hook APIs cannot rewrite prior `messages[]` (e.g. Codex ChatGPT OAuth, Antigravity default quota) | **Not supported** | — | Host extension APIs are **append-only** and default subscription routes do not expose a user-controlled API endpoint. Full support awaits a host-level pre-request projection hook. | N/A |
@@ -42,6 +43,18 @@ Use `/penro status` to inspect the active preset, usage and compactions. When a 
 | Summary corrections | Mainline in-place replacement | Mainline in-place replacement | Tail append (`correction: true`) or explicit non-shrinking `override: true` |
 
 Switch with `/penro preset paper-v1`, `/penro preset latest`, or `/penro preset experimental`. Switching resets learned policy estimates and retains the active history and usage totals. For startup, an explicit `preset` takes precedence over `PENRO_PRESET`. Both accept `latest`, `vnext` (alias of `latest`), `paper-v1`, or `experimental`. To install the frozen paper release directly, use `pi install git:github.com/muzhi-xie/penro-loop@v1.0-paper`.
+
+## Use with DeepSeek Harness (`dsh`)
+
+Penro Loop ships a native [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`@deepseek-ai/dsh >=0.3.0-rc.4`) Cordis bundle (`cordis.patch.yml` + `penro-loop/dsh`) with zero host runtime dependencies:
+
+```sh
+dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git
+# Or from a built local checkout:
+dsh plugin add ./penro-loop
+```
+
+Verify the bundle layer with `dsh --dump-config`. The adapter writes summaries directly onto DSH’s append-only session surface via `surfaceOp` replacements (preserving the full human transcript), tracks disjoint `TokenUsage` (`inputTokens + cacheReadTokens + cacheWriteTokens`), offloads oversized tool output via `tools/post-execute` (skipping output already spilled by `dsh-spill-policy`), and exposes `/penro status`, `/penro preset latest|paper-v1|experimental`, `/penro freeze`, and `/penro unfreeze`. Removing the bundle leaves committed surface summaries intact and returns new turns to DSH natively.
 
 ## Integrate a custom agent
 
@@ -117,7 +130,7 @@ Changes without direct live LLM validation are kept out of the default `latest` 
 - **Promoting `experimental` behaviors to `latest`**: tail summary corrections (`correction`/`override`), decaying archive-miss feedback with quiet-turn `tau` recovery, and compaction-interval offload carry with 256-entry live-session tracking are available opt-in under `preset: "experimental"` pending paired live evaluation.
 - **Fractional confidence weighting for inferred script reads**: deferred until labeled real-session shell/script traces quantify actual recall vs. noise.
 - **Paired live `latest` vs. `experimental` vs. `paper-v1` benchmark report**: planned on representative long-horizon coding and data-analysis sessions (including `lightModel` presets).
-- **Additional harness adapters, Tier 2 proxy & freeze exit**: mid-session freeze mode on Pi, native Tier 1 adapters for additional open-hook harnesses (such as `dsh` and OpenCode), and a Tier 2 local API proxy + MCP integration with freeze pass-through exit for custom-`base_url` hosts, each released only after end-to-end validation against the target harness.
+- **Additional harness adapters, Tier 2 proxy & freeze exit**: mid-session freeze mode on Pi, live end-to-end validation of the DeepSeek Harness (`dsh`) adapter, native Tier 1 adapters for additional open-hook harnesses (such as OpenCode), and a Tier 2 local API proxy + MCP integration with freeze pass-through exit for custom-`base_url` hosts, each promoted only after end-to-end validation against the target harness.
 
 ## Citation
 
