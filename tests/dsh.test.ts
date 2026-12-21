@@ -472,3 +472,93 @@ test('DSH native compaction checkpoint and publicMessage translation', async (t)
   assert.equal(observeUsage(capturedCore!, undefined), false);
   assert.equal(observeUsage(capturedCore!, { inputTokens: -1, outputTokens: 10 }), false);
 });
+
+test('DSH protected host bootstrap anchors stay untouched on surface replacement and skip host-truncated reads', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, emit, emitSync, runPreStep, runPostExecute } = createFakeCordis();
+  let capturedCore: PenroLoop | undefined;
+  createDshPlugin({ dshHome: directory, onCore: (c) => { capturedCore = c; } }).apply(ctx);
+
+  const session = new FakeDshSession('dsh-anchors-1', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  await emit('agent/created', { agent, source: 'startup' });
+
+  session.append(
+    'system/message',
+    { turn: 0, step: 0, message: { id: randomUUID(), role: 'system', content: [{ type: 'text', text: 'DSH system' }], source: { kind: 'system-prompt' } } },
+    { surfaceOp: 'append' },
+  );
+  // Turn 1 user prompt followed immediately by DSH bootstrap anchors (AGENTS.md, runtime-context, skill-catalog)
+  const u1 = session.append('user/message', userMsg('Inspect service.log'), { surfaceOp: 'append' });
+  const aInst = session.append(
+    'user/message',
+    { id: randomUUID(), role: 'user', content: [{ type: 'text', text: '<system-reminder>AGENTS.md</system-reminder>' }], source: { kind: 'agent-instructions', form: 'instructions' } },
+    { surfaceOp: 'append' },
+  );
+  const rCtx = session.append(
+    'user/message',
+    { id: randomUUID(), role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime</system-reminder>' }], source: { kind: 'runtime-context', form: 'snapshot', sections: [] } },
+    { surfaceOp: 'append' },
+  );
+  const sCat = session.append(
+    'user/message',
+    { id: randomUUID(), role: 'user', content: [{ type: 'text', text: '<system-reminder>skills</system-reminder>' }], source: { kind: 'skill-catalog', form: 'catalog' } },
+    { surfaceOp: 'append' },
+  );
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 1, message: assistantMsg([{ type: 'tool-call', id: 'b1', name: 'bash', arguments: '{"command":"cat service.log"}' }]) },
+    { surfaceOp: 'append' },
+  );
+  session.append(
+    'tool/result',
+    { turn: 1, step: 1, message: toolResultMsg('b1', 'ERROR SKU-7741') },
+    { surfaceOp: 'append' },
+  );
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 2, message: assistantMsg([{ type: 'text', text: 'Found SKU-7741.' }]) },
+    { surfaceOp: 'append' },
+  );
+  await runPreStep(agent, [userMsg('Now condense Turn 1.')], 2, 1);
+
+  // Protected host anchors must NOT appear as PenroLoop groups
+  const penroTool = tools.get('penro_context')!;
+  const before = capturedCore!.view();
+  assert.ok(!before.some((n) => JSON.stringify(n.messages ?? '').includes('AGENTS.md')));
+  assert.ok(!before.some((n) => JSON.stringify(n.messages ?? '').includes('skills')));
+
+  const callId = 'pc_rep_anchor';
+  const replaceChanges = [{ start_id: before[0].id, end_id: before[2].id, text: 'Turn 1: found SKU-7741.' }];
+  session.append(
+    'assistant/message',
+    { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes: replaceChanges }) }]) },
+    { surfaceOp: 'append' },
+  );
+  const res = await penroTool.execute({ action: 'replace', changes: replaceChanges }, { callId, agent });
+  session.append('tool/result', { turn: 2, step: 1, message: toolResultMsg(callId, res.text) }, { surfaceOp: 'append' });
+
+  await runPreStep(agent, [], 2, 2);
+
+  // All 3 DSH bootstrap anchors AND tiny u1 ahead of them stay untouched in place (zero prefix bust!)
+  const surface = session.surface.nodes;
+  assert.ok(surface.includes(u1.seq));
+  assert.ok(surface.includes(aInst.seq));
+  assert.ok(surface.includes(rCtx.seq));
+  assert.ok(surface.includes(sCat.seq));
+  assert.ok(session.deriveMessages().some((m) => /<penro_summary/.test(m.content[0]?.text ?? '')));
+
+  // Next sync must NOT resurrect u1 as a duplicate unreplaced group (covered by summary!)
+  await runPreStep(agent, [userMsg('Follow up')], 3, 1);
+  const after = capturedCore!.view();
+  assert.ok(!after.some((n) => n.id === before[0].id));
+  assert.ok(after.some((n) => n.text?.includes('Turn 1: found SKU-7741.')));
+
+  // Host-truncated read/bash outputs with <path> or omitted-lines hints are skipped by Penro offload
+  const hugeHostTruncated = '<path>/tmp/service.log</path>\n' + 'x'.repeat(25000) + '\n[read this file directly for omitted lines.]';
+  const post = await runPostExecute(
+    { name: 'read', arguments: { file_path: 'service.log' }, agent },
+    { isError: false, content: [{ type: 'text', text: hugeHostTruncated }] },
+  );
+  assert.equal(post.content, undefined);
+});

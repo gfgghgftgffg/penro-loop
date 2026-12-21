@@ -90,6 +90,22 @@ function isPenroDeleted(message: Host): boolean {
   return message?.source?.kind === PLUGIN_SOURCE_KIND && message?.source?.isDeleted === true;
 }
 
+const PROTECTED_HOST_SOURCE_KINDS = new Set([
+  'agent-instructions',
+  'runtime-context',
+  'skill-catalog',
+]);
+const PROTECTED_HOST_FORMS = new Set(['instructions', 'catalog', 'snapshot']);
+
+/** Host-managed durable context messages (AGENTS.md, runtime-context, skill catalog) that DSH re-injects if shadowed. */
+function isProtectedHostContext(message: Host): boolean {
+  if (message?.role !== 'user') return false;
+  const kind = message?.source?.kind;
+  const form = message?.source?.form;
+  if (kind === PLUGIN_SOURCE_KIND || kind === 'user' || kind === 'compaction') return false;
+  return PROTECTED_HOST_SOURCE_KINDS.has(kind) || PROTECTED_HOST_FORMS.has(form);
+}
+
 function isPenroSummary(message: Host): boolean {
   return message?.source?.kind === PLUGIN_SOURCE_KIND && typeof message?.source?.replacementId === 'string';
 }
@@ -294,7 +310,7 @@ function syncSessionMessages(session: Host, state: SessionState): Node[] {
   const records: Message[] = [];
   for (const msg of derived) {
     if (msg.role === 'system' && !records.length) continue;
-    if (isPenroNotice(msg) || isPenroDeleted(msg)) continue;
+    if (isPenroNotice(msg) || isPenroDeleted(msg) || isProtectedHostContext(msg)) continue;
     records.push(publicMessage(msg, state.core));
   }
   return state.core.sync(records);
@@ -396,6 +412,24 @@ export function flushPendingSurfaceCommit(
     return seqs;
   };
 
+  const protectedSeqSet = (): Set<number> => {
+    const seqs = new Set<number>();
+    for (const msg of derivedMessages()) {
+      if (!isProtectedHostContext(msg)) continue;
+      const seq = state.seqByMessageId.get(String(msg.id));
+      if (Number.isSafeInteger(seq)) seqs.add(seq!);
+    }
+    return seqs;
+  };
+  const messageCharsBySeq = (): Map<number, number> => {
+    const sizes = new Map<number, number>();
+    for (const msg of derivedMessages()) {
+      const seq = state.seqByMessageId.get(String(msg.id));
+      if (Number.isSafeInteger(seq)) sizes.set(seq!, textBlocks(msg.content).length);
+    }
+    return sizes;
+  };
+
   const resultSeq = findToolResultSeq();
   let receiptEmitted = false;
   for (const edit of pending.edits) {
@@ -425,34 +459,62 @@ export function flushPendingSurfaceCommit(
       const notices = noticeSeqSet();
       while (startIdx > 0 && notices.has(nodes[startIdx - 1])) startIdx -= 1;
     }
-    const shadowedSeqs = nodes.slice(startIdx, endIdx + 1);
-    const surfaceIntent = {
-      surfaceOp: { op: 'replace' as const, startSeq: nodes[startIdx], endSeq: endSeq! },
-      sourceEventSeqs: shadowedSeqs,
-    };
 
-    if (edit.summaryNode) {
-      const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
-        kind: PLUGIN_SOURCE_KIND,
-        replacementId: edit.summaryNode.id,
-      });
-      const committed = session.append('user/message', msg, surfaceIntent);
-      recordEventIndex(state, committed);
-    } else if (isSelfEnd && pending.receipt) {
-      // Replace the self-consuming penro_context call+result directly with the user/message receipt.
-      // Using user/message (never developer/message) keeps agent/pre-step commits 100% valid in DSH v4 logs.
-      const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
-        kind: PLUGIN_SOURCE_KIND,
-        form: 'notice',
-        summary: pending.receipt.slice(0, 120),
-        isReceipt: true,
-      });
-      const committed = session.append('user/message', receiptMsg, surfaceIntent);
-      recordEventIndex(state, committed);
-      receiptEmitted = true;
-    } else {
-      const committed = session.append('user/message', makeDeletedTombstone(), surfaceIntent);
-      recordEventIndex(state, committed);
+    // Partition around protected host-managed context anchors (AGENTS.md, runtime-context, skill-catalog)
+    // so DSH never re-injects them at the tail or loses their cached prefix.
+    const protectedSeqs = protectedSeqSet();
+    const spanNodes = nodes.slice(startIdx, endIdx + 1);
+    const segments: number[][] = [];
+    let currentSeg: number[] = [];
+    for (const seq of spanNodes) {
+      if (protectedSeqs.has(seq)) {
+        if (currentSeg.length) {
+          segments.push(currentSeg);
+          currentSeg = [];
+        }
+      } else {
+        currentSeg.push(seq);
+      }
+    }
+    if (currentSeg.length) segments.push(currentSeg);
+    if (!segments.length) continue;
+
+    const sizes = segments.length > 1 ? messageCharsBySeq() : undefined;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const isLastSeg = i === segments.length - 1;
+      // Preserve a tiny single-message prompt sitting ahead of protected bootstrap anchors
+      // so the entire downstream bootstrap KV prefix stays warm (PenroLoop still treats it as covered).
+      if (!isLastSeg && seg.length === 1 && (sizes?.get(seg[0]) ?? 0) <= 2000) {
+        continue;
+      }
+      const surfaceIntent = {
+        surfaceOp: { op: 'replace' as const, startSeq: seg[0], endSeq: seg.at(-1)! },
+        sourceEventSeqs: seg,
+      };
+      if (isLastSeg && edit.summaryNode) {
+        const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
+          kind: PLUGIN_SOURCE_KIND,
+          replacementId: edit.summaryNode.id,
+        });
+        const committed = session.append('user/message', msg, surfaceIntent);
+        recordEventIndex(state, committed);
+      } else if (isLastSeg && isSelfEnd && pending.receipt) {
+        // Replace the self-consuming penro_context call+result directly with the user/message receipt.
+        // Using user/message (never developer/message) keeps agent/pre-step commits 100% valid in DSH v4 logs.
+        const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
+          kind: PLUGIN_SOURCE_KIND,
+          form: 'notice',
+          summary: pending.receipt.slice(0, 120),
+          isReceipt: true,
+        });
+        const committed = session.append('user/message', receiptMsg, surfaceIntent);
+        recordEventIndex(state, committed);
+        receiptEmitted = true;
+      } else {
+        const committed = session.append('user/message', makeDeletedTombstone(), surfaceIntent);
+        recordEventIndex(state, committed);
+      }
     }
   }
 
@@ -471,7 +533,9 @@ export function flushPendingSurfaceCommit(
 }
 
 function alreadySpilledByHost(text: string): boolean {
-  return /\[.*omitted.*spill|Full output saved to:/i.test(text);
+  return /\[.*omitted.*spill|Full output saved to:|read this file directly for omitted lines\.|^\s*<path>[^<]+<\/path>/i.test(
+    text,
+  );
 }
 
 /** Create a DeepSeek Harness (v0.3+) Cordis plugin for Penro Loop. */
