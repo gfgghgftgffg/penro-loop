@@ -81,8 +81,13 @@ function isPenroNotice(message: Host): boolean {
   return (
     message?.source?.kind === PLUGIN_SOURCE_KIND &&
     message?.source?.form === 'notice' &&
-    message?.source?.isReceipt !== true
+    message?.source?.isReceipt !== true &&
+    message?.source?.isDeleted !== true
   );
+}
+
+function isPenroDeleted(message: Host): boolean {
+  return message?.source?.kind === PLUGIN_SOURCE_KIND && message?.source?.isDeleted === true;
 }
 
 function isPenroSummary(message: Host): boolean {
@@ -102,12 +107,12 @@ function makeUserMessage(text: string, source: Host): Host {
   });
 }
 
-function makeEmptyDeveloperMessage(): Host {
-  return Object.freeze({
-    id: randomUUID(),
-    role: 'developer',
-    content: Object.freeze([]),
-    source: Object.freeze({ kind: PLUGIN_SOURCE_KIND }),
+function makeDeletedTombstone(): Host {
+  return makeUserMessage('<penro_deleted/>', {
+    kind: PLUGIN_SOURCE_KIND,
+    form: 'notice',
+    summary: 'Removed obsolete context span',
+    isDeleted: true,
   });
 }
 
@@ -289,7 +294,7 @@ function syncSessionMessages(session: Host, state: SessionState): Node[] {
   const records: Message[] = [];
   for (const msg of derived) {
     if (msg.role === 'system' && !records.length) continue;
-    if (isPenroNotice(msg)) continue;
+    if (isPenroNotice(msg) || isPenroDeleted(msg)) continue;
     records.push(publicMessage(msg, state.core));
   }
   return state.core.sync(records);
@@ -369,20 +374,30 @@ function mapSurfaceSpanForSources(
 export function flushPendingSurfaceCommit(
   session: Host,
   state: SessionState,
-  position: { turn: number; step: number } = { turn: 0, step: 0 },
+  _position: { turn: number; step: number } = { turn: 0, step: 0 },
 ): boolean {
   const pending = state.pendingCommit;
   if (!pending) return false;
   state.pendingCommit = undefined;
 
   const surfaceNodes = (): number[] => (Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : []);
+  const derivedMessages = (): Host[] => (typeof session?.deriveMessages === 'function' ? session.deriveMessages() : []);
   const findToolResultSeq = (): number | undefined => {
-    const derived: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
-    const match = derived.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
+    const match = derivedMessages().findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
     return match ? state.seqByMessageId.get(String(match.id)) : undefined;
+  };
+  const noticeSeqSet = (): Set<number> => {
+    const seqs = new Set<number>();
+    for (const msg of derivedMessages()) {
+      if (!isPenroNotice(msg)) continue;
+      const seq = state.seqByMessageId.get(String(msg.id));
+      if (Number.isSafeInteger(seq)) seqs.add(seq!);
+    }
+    return seqs;
   };
 
   const resultSeq = findToolResultSeq();
+  let receiptEmitted = false;
   for (const edit of pending.edits) {
     if (edit.insertAfter && edit.summaryNode) {
       const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
@@ -394,19 +409,25 @@ export function flushPendingSurfaceCommit(
       continue;
     }
 
-    const endSeq = edit.endSeq === -1 ? resultSeq : edit.endSeq;
+    const isSelfEnd = edit.endSeq === -1;
+    const endSeq = isSelfEnd ? resultSeq : edit.endSeq;
     if (!Number.isSafeInteger(endSeq)) {
       throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
     }
     const nodes = surfaceNodes();
-    const startIdx = nodes.indexOf(edit.startSeq);
+    let startIdx = nodes.indexOf(edit.startSeq);
     const endIdx = nodes.indexOf(endSeq!);
     if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
       throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
     }
+    // Absorb any immediately preceding stale Penro compaction notices into the self-consuming edit.
+    if (isSelfEnd) {
+      const notices = noticeSeqSet();
+      while (startIdx > 0 && notices.has(nodes[startIdx - 1])) startIdx -= 1;
+    }
     const shadowedSeqs = nodes.slice(startIdx, endIdx + 1);
     const surfaceIntent = {
-      surfaceOp: { op: 'replace' as const, startSeq: edit.startSeq, endSeq: endSeq! },
+      surfaceOp: { op: 'replace' as const, startSeq: nodes[startIdx], endSeq: endSeq! },
       sourceEventSeqs: shadowedSeqs,
     };
 
@@ -417,18 +438,25 @@ export function flushPendingSurfaceCommit(
       });
       const committed = session.append('user/message', msg, surfaceIntent);
       recordEventIndex(state, committed);
+    } else if (isSelfEnd && pending.receipt) {
+      // Replace the self-consuming penro_context call+result directly with the user/message receipt.
+      // Using user/message (never developer/message) keeps agent/pre-step commits 100% valid in DSH v4 logs.
+      const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
+        kind: PLUGIN_SOURCE_KIND,
+        form: 'notice',
+        summary: pending.receipt.slice(0, 120),
+        isReceipt: true,
+      });
+      const committed = session.append('user/message', receiptMsg, surfaceIntent);
+      recordEventIndex(state, committed);
+      receiptEmitted = true;
     } else {
-      // An empty developer/message retains its surface position while deriving to null (zero wire message).
-      const committed = session.append(
-        'developer/message',
-        { turn: position.turn, step: position.step, message: makeEmptyDeveloperMessage() },
-        surfaceIntent,
-      );
+      const committed = session.append('user/message', makeDeletedTombstone(), surfaceIntent);
       recordEventIndex(state, committed);
     }
   }
 
-  if (pending.receipt) {
+  if (pending.receipt && !receiptEmitted) {
     const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
       kind: PLUGIN_SOURCE_KIND,
       form: 'notice',

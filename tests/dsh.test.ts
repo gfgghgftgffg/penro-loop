@@ -54,6 +54,9 @@ class FakeDshSession {
 
   append(type: string, data: AnyObj, opts?: AnyObj) {
     if (this.publishing) throw new Error('Reentrant session.append() is prohibited during publication');
+    if (type === 'developer/message') {
+      throw new Error('SessionFormatError: developer/message does not match an open turn and step');
+    }
     const seq = this.events.length;
     const event: AnyObj = { seq, time: Date.now(), type, data, ...(opts ?? {}) };
     if (opts?.surfaceOp === 'append') {
@@ -274,7 +277,18 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
     { surfaceOp: 'append' },
   );
 
-  // Model calls penro_context replace (folding Turn 1 and deleting the completed find call; self-call is auto-consumed by PenroLoop)
+  // Model calls penro_context replace (folding Turn 1 and deleting the completed find call; self-call is auto-consumed into the receipt)
+  // Also place a stale Penro compaction notice right before the replace call to verify it gets absorbed!
+  session.append(
+    'user/message',
+    {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: 'STALE_NOTICE_BEFORE_REPLACE' }],
+      source: { kind: 'penro-loop', form: 'notice', summary: 'Penro Loop compaction notice' },
+    },
+    { surfaceOp: 'append' },
+  );
   const nodesBefore = capturedCore!.view();
   const firstId = nodesBefore[0].id;
   const secondId = nodesBefore[1].id;
@@ -326,9 +340,10 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
   assert.equal(derived[0].role, 'system');
   assert.ok(derived.some((m) => m.role === 'user' && /<penro_summary/.test(m.content[0]?.text ?? '')));
   assert.ok(derived.some((m) => m.role === 'user' && /<penro_receipt>/.test(m.content[0]?.text ?? '')));
-  // Self-consumed penro_context call & tool/result must be shadowed off the live surface
+  // Self-consumed penro_context call, tool/result, and preceding stale notice must be shadowed off the live surface
   assert.ok(!derived.some((m) => m.role === 'tool' && m.toolCallId === replaceCallId));
   assert.ok(!derived.some((m) => m.role === 'assistant' && m.content.some((b: AnyObj) => b.id === replaceCallId)));
+  assert.ok(!derived.some((m) => /STALE_NOTICE_BEFORE_REPLACE/.test(m.content[0]?.text ?? '')));
   // Original raw log remains append-only and intact
   assert.ok(session.rawEventCount > derived.length);
   // Plain-file archive on disk retains original evidence
