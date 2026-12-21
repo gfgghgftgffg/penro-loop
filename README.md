@@ -9,6 +9,18 @@ The controller accounts for providers’ tiered KV-cache pricing and prefix-inva
 
 ![Penro Loop unified context architecture](docs/assets/penro-loop-architecture.svg)
 
+## Harness support & exit matrix
+
+Penro Loop requires two host capabilities to deliver its verified economics and task quality: **(1) projecting or rewriting historical `messages[]` before each model request** (natively or via a user-configured local API endpoint), and **(2) reading per-response `usage` counts**. We intentionally do **not** ship a degraded Skill-only fallback that cannot fold prior turns.
+
+| Tier, host class & representative hosts | Status | How to use | Requirements & trade-offs | How to exit |
+| --- | --- | --- | --- | --- |
+| **Tier 1 · Native extension (Pi)**<br>Open-hook coding harness (`pi-coding-agent`) | **Available** | `pi install git:github.com/muzhi-xie/penro-loop` and run `/reload`. | Private local archive per session; zero proxy overhead, full KV-cache alignment, and exact provider `usage`. | Disable or uninstall at any time—Pi keeps its append-only log and disk archives remain plain readable files. Mid-session **freeze mode** (keep existing summaries, pass new turns through untouched) is **in progress**. |
+| **Tier 1 · Native extension (other open-hook hosts)**<br>Hosts with native pre-request message & usage hooks (e.g. `dsh`, OpenCode) | **In progress** | Native adapters built on `penro-loop/spi` (no proxy needed). | Uses each host’s native lifecycle hooks with zero protocol translation overhead. | Native disable/uninstall returns to host append-only logs; mid-session **freeze mode** planned alongside each adapter. |
+| **Tier 1 · Custom agent / SPI**<br>Any custom agent loop or SDK via `penro-loop/spi` | **Available** | Call `sync()` / `renderMessages()` before each provider request and `recordUsage()` after each response. | Host maintains stable message IDs, ordered history, and per-response `usage` reporting. | **Native freeze supported**: stop emitting notices and `replace` calls while keeping existing rendered summaries; remove SPI calls to return to raw history. |
+| **Tier 2 · Local API proxy + MCP**<br>External-API hosts accepting a custom `base_url` and MCP tools (e.g. Claude Code, Codex API / custom provider) | **In progress** | Point the host’s custom API `base_url` to the local Penro proxy paired with its MCP server. | Requires API key / BYOK / custom `base_url` (never intercepts closed OAuth subscription routes or mutates host databases); disable or raise host auto-compaction to avoid double compaction; Responses API runs in stateless `input[]` mode. | **Freeze pass-through (`freeze`, planned)**: keep existing fold mappings active (preventing full-history bounce-back) while passing all new turns through untouched; restore default `base_url` once the session finishes. |
+| **Tier 3 · Append-only Skill / Plugin hosts**<br>Closed subscription routes whose Skill / MCP / Hook APIs cannot rewrite prior `messages[]` (e.g. Codex ChatGPT OAuth, Antigravity default quota) | **Not supported** | — | Host extension APIs are **append-only** and default subscription routes do not expose a user-controlled API endpoint. Full support awaits a host-level pre-request projection hook. | N/A |
+
 ## Use with Pi
 
 ```sh
@@ -105,7 +117,7 @@ Changes without direct live LLM validation are kept out of the default `latest` 
 - **Promoting `experimental` behaviors to `latest`**: tail summary corrections (`correction`/`override`), decaying archive-miss feedback with quiet-turn `tau` recovery, and compaction-interval offload carry with 256-entry live-session tracking are available opt-in under `preset: "experimental"` pending paired live evaluation.
 - **Fractional confidence weighting for inferred script reads**: deferred until labeled real-session shell/script traces quantify actual recall vs. noise.
 - **Paired live `latest` vs. `experimental` vs. `paper-v1` benchmark report**: planned on representative long-horizon coding and data-analysis sessions (including `lightModel` presets).
-- **Additional official harness adapters**: built on top of `penro-loop/spi` once tested end-to-end against each target harness.
+- **Additional harness adapters, Tier 2 proxy & freeze exit**: mid-session freeze mode on Pi, native Tier 1 adapters for additional open-hook harnesses (such as `dsh` and OpenCode), and a Tier 2 local API proxy + MCP integration with freeze pass-through exit for custom-`base_url` hosts, each released only after end-to-end validation against the target harness.
 
 ## Citation
 
