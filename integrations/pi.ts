@@ -125,11 +125,33 @@ function projection(ctx: Host): AgentMessage[] | undefined {
     sm?.getBranch?.()?.flatMap((e: Host) => (e.type === 'message' ? [e.message] : []))
   );
 }
+const SUB2API_CHECKPOINT = 'sub2api-codex-native-compaction';
+
+// Sub2API replays its opaque checkpoint only if the entire projected prefix
+// still matches Pi's serialization. Do not fold it or translate its tool receipts.
+function checkpointIds(ctx: Host, entries: Host[]): Set<string> {
+  const checkpoint = entries[0]?.sourceEntry;
+  const pinned = new Set<string>();
+  if (checkpoint?.type !== 'compaction' || checkpoint.details?.kind !== SUB2API_CHECKPOINT ||
+      !checkpoint.id || (checkpoint.details.model && ctx.model?.id && checkpoint.details.model !== ctx.model.id))
+    return pinned;
+  const branch: Host[] = ctx.sessionManager.getBranch?.() ?? [];
+  const index = branch.findIndex(e => e.id === checkpoint.id);
+  if (index < 0) return pinned;
+  const before = new Set(branch.slice(0, index + 1).map(e => e.id));
+  for (const entry of entries) {
+    const id = entry.sourceEntry?.id;
+    if (!id || !before.has(id)) break;
+    entry.messages?.forEach((_: unknown, i: number) => pinned.add(id + ':' + i));
+  }
+  return pinned;
+}
+
 // Match cloned context messages by content and occurrence, then use persisted
 // entry IDs so equal messages stay distinct after host compaction or branching.
-function identities(ctx: Host) {
+function identities(entries: Host[]) {
   const ids = new Map<string, string[]>();
-  for (const entry of ctx.sessionManager?.buildSessionProjection?.()?.entries ?? []) {
+  for (const entry of entries) {
     if (!entry.sourceEntry?.id) continue;
     entry.messages?.forEach((m: AgentMessage, i: number) => {
       const key = messageKey(m),
@@ -151,7 +173,9 @@ function previousSession(path: string) {
   }
 }
 function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
-  const ids = identities(ctx);
+  const entries = ctx.sessionManager?.buildSessionProjection?.()?.entries ?? [];
+  const ids = identities(entries);
+  const pinned = checkpointIds(ctx, entries);
   const prefix: AgentMessage[] = [],
     originals = new Map<string, AgentMessage>(),
     counts = new Map<string, number>();
@@ -166,6 +190,10 @@ function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
       count = counts.get(key) ?? 0;
     counts.set(key, count + 1);
     const id = ids.get(key)?.shift() ?? key + ':' + count;
+    if (!records.length && pinned.has(id)) {
+      prefix.push(original);
+      continue;
+    }
     const message =
       original.role === 'toolResult' && !original.isError && Object.hasOwn(receipts, original.toolCallId)
         ? {
@@ -273,7 +301,10 @@ export function createPiExtension(options: PiOptions = {}) {
           !existsSync(join(directory, 'history.jsonl'))
         ) {
           const entries = ctx.sessionManager?.buildSessionProjection?.()?.entries ?? [];
-          const last = entries.findLast((e: Host) => e.sourceEntry?.id && e.messages?.length);
+          // A checkpoint-only fork has no Penro-managed boundary to inherit.
+          const pinned = checkpointIds(ctx, entries);
+          const last = entries.findLast((e: Host) => e.sourceEntry?.id && e.messages?.length &&
+            !pinned.has(e.sourceEntry.id + ':' + (e.messages.length - 1)));
           const parent = last && previousSession(start.previousSessionFile);
           if (parent && existsSync(join(dirFor(parent), 'history.jsonl'))) {
             const source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
@@ -401,6 +432,7 @@ export function createPiExtension(options: PiOptions = {}) {
       const prefix = pendingPrefix;
       pendingPrefix = undefined;
       core.nativeCompacted(
+        saved?.details?.kind !== SUB2API_CHECKPOINT &&
         prefix?.core === core && saved?.id && saved.summary && saved.firstKeptEntryId === prefix.kept
           ? { key: saved.id + ':0', summary: saved.summary, prefixIds: prefix.ids }
           : undefined,

@@ -30,6 +30,11 @@ pi install git:github.com/muzhi-xie/penro-loop
 
 Restart Pi or run `/reload`. In Pi TUI and Pi Web, the live footer shows the preset, active input against the model window (`peak`), reclaimed tokens (`saved`), cache hit rate (`cache %`), Penro compactions (`compact`), host native compactions (`native`), and inbound offloads (`offload`). Use `/penro panel on` for a three-line dashboard with logical context and online policy details, and `/penro panel off` to hide it. `/penro widget on|off` is an alias.
 
+**Sub2API Codex native compaction:** For a recognized native checkpoint, the Pi adapter
+leaves the checkpoint and retained prefix untouched so the provider can match its replay input.
+Only messages after the checkpoint are eligible for Penro edits. This reduces the material
+available for later folds. Ordinary Pi compaction summaries still use the normal archive linkage.
+
 Use `/penro status` to inspect the active preset, usage and compactions. When a notice appears, the agent can find completed groups and replace them with a summary using `penro_context`. Follow a summary’s directory to check original evidence.
 
 | Behavior | `latest` (default) | `paper-v1` (frozen) | `experimental` (opt-in) |

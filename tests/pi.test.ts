@@ -260,6 +260,82 @@ test('phantom length only for small interrupted replies with real headroom', () 
     !phantomLengthThreshold([{ ...message, content: [{ type: 'text', text: 'x'.repeat(64) }] }], 128000),
   );
 });
+test('Sub2API keeps the projected checkpoint prefix intact across repeated tail folds', t => {
+  const o = session(t), hooks: Record<string, Function> = {};
+  let core!: PenroLoop;
+  const saved = { type: 'compaction', id: 'checkpoint', firstKeptEntryId: 'kept',
+    summary: '[OpenAI native compaction checkpoint]', details: { kind: 'sub2api-codex-native-compaction' } };
+  const branch = [{ id: 'kept' }, saved, { id: 'tail' }, { id: 'latest' }];
+  const entries = [
+    { sourceEntry: saved, messages: [{ role: 'compactionSummary', summary: saved.summary }] },
+    { sourceEntry: branch[0], messages: [{ role: 'user', content: 'kept' }] },
+    { sourceEntry: branch[2], messages: [{ role: 'assistant', content: 'tail' }] },
+    { sourceEntry: branch[3], messages: [{ role: 'user', content: 'latest' }] },
+  ];
+  const messages = entries.map(e => e.messages[0]);
+  const ctx = { cwd: o.workspace, sessionManager: {
+    getSessionId: () => o.session, getBranch: () => branch, buildSessionProjection: () => ({ entries, messages }),
+  } };
+  createPiExtension({ agentDir: o.workspace, onCore: c => core = c })({
+    on: (name: string, fn: Function) => hooks[name] = fn, registerTool() {}, registerCommand() {},
+  });
+  const render = () => hooks.context({ messages: structuredClone(messages) }, ctx).messages;
+  assert.deepEqual(render().slice(0, 2), messages.slice(0, 2));
+  assert.equal(core.view().length, 2);
+  core.replace([{ start_id: core.view()[0].id, text: 'folded' }]);
+  const output = render();
+  assert.deepEqual(output.slice(0, 2), messages.slice(0, 2));
+  assert.match(output[2].content, /folded/);
+  assert.deepEqual(output[3], messages[3]);
+  for (const text of ['second fold', 'third fold']) {
+    core.replace([{ start_id: core.view()[0].id, text }]);
+    const next = render();
+    assert.deepEqual(next.slice(0, 2), messages.slice(0, 2));
+    assert.match(next[2].content, new RegExp(text));
+    assert.deepEqual(next[3], messages[3]);
+  }
+  assert.equal(core.status().fold_count, 2);
+  // A later native checkpoint subsumes the previous live tail, not a Penro summary.
+  hooks.session_before_compact({ reason: 'manual', preparation: { firstKeptEntryId: 'latest' } }, ctx);
+  const second = { ...saved, id: 'next', firstKeptEntryId: 'latest' };
+  branch.push(second);
+  entries.splice(0, 3, { sourceEntry: second, messages: [{ role: 'compactionSummary', summary: second.summary }] });
+  messages.splice(0, 3, entries[0].messages[0]);
+  hooks.session_compact({ compactionEntry: second }, ctx);
+  assert.equal(core.status().native_compaction_count, 1);
+  assert.equal(core.replacementFor('next:0'), undefined);
+  assert.deepEqual(render(), messages);
+  assert.equal(core.view().length, 0);
+});
+
+test('a fork ending at the opaque checkpoint starts without a Penro history boundary', async t => {
+  const { writeFileSync } = await import('node:fs');
+  const o = session(t), hooks: Record<string, Function> = {};
+  let id = 'parent', core!: PenroLoop;
+  const checkpoint = { id: 'opaque', type: 'compaction', details: { kind: 'sub2api-codex-native-compaction' } };
+  const entries = [
+    { sourceEntry: checkpoint, messages: [{ role: 'compactionSummary', summary: 'native' }] },
+    { sourceEntry: { id: 'tail' }, messages: [{ role: 'user', content: 'parent only' }] },
+  ];
+  const ctx = { cwd: o.workspace, sessionManager: {
+    getSessionId: () => id, getBranch: () => entries.map(e => e.sourceEntry),
+    buildSessionProjection: () => ({ entries, messages: entries.map(e => e.messages[0]) }),
+  } };
+  createPiExtension({ agentDir: o.workspace, onCore: c => core = c })({
+    on: (name: string, hook: Function) => hooks[name] = hook, registerTool() {},
+  });
+  const render = () => hooks.context(ctx.sessionManager.buildSessionProjection(), ctx).messages;
+  render();
+  assert.equal(core.view().length, 1);
+  const path = o.workspace + '/parent.jsonl';
+  writeFileSync(path, JSON.stringify({ type: 'session', id }) + '\n');
+  id = 'child';
+  entries.pop();
+  hooks.session_start({ reason: 'fork', previousSessionFile: path }, ctx);
+  assert.deepEqual(render(), entries[0].messages);
+  assert.equal(core.view().length, 0);
+});
+
 test('fork uses stable entry boundaries and preserves a prior edit', async (t) => {
   const { writeFileSync } = await import('node:fs');
   const o = session(t),
