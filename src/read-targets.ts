@@ -150,11 +150,17 @@ function shellInputs(command: string): string[] {
     const c = command[i] ?? '\n';
     if (c === '\\' && quote !== "'") {
       const next = command[i + 1];
-      // Double quotes only escape shell-special characters. Also accept literal
-      // drive paths emitted unquoted by Windows tools, without swallowing operators.
+      // Double quotes only escape shell-special characters. Unquoted words preserve `\` as a
+      // Windows path separator before ordinary path characters (drive-letter, relative, rooted,
+      // and UNC paths) while keeping POSIX escapes (`\cat`, `\&`, `\ `, `\\`) intact.
+      const isUncLead = !word && next === '\\' && /[\p{L}\p{N}_.-]/u.test(command[i + 2] ?? '');
+      const isPathChar = Boolean(next && /[\p{L}\p{N}_.-]/u.test(next));
       const separator = quote === '"'
-        ? next && !'"\\$`\n'.includes(next)
-        : word && /^[A-Za-z]:(?:[\\/]|$)/.test(word) && next && /[\p{L}\p{N}_.-]/u.test(next);
+        ? Boolean(next && !'"\\$`\n'.includes(next))
+        : Boolean(
+            isUncLead ||
+            (isPathChar && (word ? true : /^\\[^\s"';&|<>]*\\/.test(command.slice(i)))),
+          );
       if (separator) {
         word = (word ?? '') + c;
         continue;
