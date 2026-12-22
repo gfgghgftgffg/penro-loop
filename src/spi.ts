@@ -82,6 +82,7 @@ export class PenroLoop {
     this.runtime = new Runtime(options.session, options.directory, options.workspace);
     this.archive = bindArchive(this.runtime.storage.directory, options.workspace, options.workspaceLink);
     this.engine = new UnifiedExpectedValueEngine({
+      model: options.model,
       preset: this.options.preset,
       lambda: options.lambda,
       conservatism: options.conservatism,
@@ -90,7 +91,6 @@ export class PenroLoop {
       archiveRoot: this.runtime.storage.directory,
       ...settings,
     });
-    this.engine.model = options.model;
     this.engine.setActiveNodesProvider(() => this.view());
   }
   get preset() { return this.engine.preset; }
@@ -176,6 +176,9 @@ export class PenroLoop {
       throw Error('Invalid provider usage');
     this.billed += cost;
     this.peakInput = Math.max(this.peakInput, input);
+    // Only requests with a reported `cached` field enter the cache-hit denominator.
+    // Hosts whose providers omit cache-read fields on misses (e.g. DSH) should normalize
+    // missing cache reads to 0 before calling recordUsage() to match host cumulative cache rates.
     if (usage.cached !== undefined) {
       this.cachedInputTotal += input;
       this.cachedHitTotal += cached;
