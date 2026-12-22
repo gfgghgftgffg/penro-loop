@@ -14,6 +14,7 @@ import {
 } from '../src/spi.ts';
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
+import { PiSession } from './pi-session.ts';
 import { tool } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
@@ -291,7 +292,7 @@ export function createPiExtension(options: PiOptions = {}) {
             });
           }
         }
-        active = new PenroLoop({ ...options, session, directory, workspace, ...settings });
+        active = new PiSession({ ...options, session, directory, workspace, ...settings });
         identity = directory;
         noticeKind = '';
         action = '';
