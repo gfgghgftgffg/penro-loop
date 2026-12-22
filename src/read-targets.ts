@@ -149,6 +149,16 @@ function shellInputs(command: string): string[] {
   for (; i <= command.length; i++) {
     const c = command[i] ?? '\n';
     if (c === '\\' && quote !== "'") {
+      const next = command[i + 1];
+      // Double quotes only escape shell-special characters. Also accept literal
+      // drive paths emitted unquoted by Windows tools, without swallowing operators.
+      const separator = quote === '"'
+        ? next && !'"\\$`\n'.includes(next)
+        : word && /^[A-Za-z]:(?:[\\/]|$)/.test(word) && next && /[\p{L}\p{N}_.-]/u.test(next);
+      if (separator) {
+        word = (word ?? '') + c;
+        continue;
+      }
       if (++i >= command.length) return files;
       if (command[i] !== '\n') {
         quotedWord = true;
