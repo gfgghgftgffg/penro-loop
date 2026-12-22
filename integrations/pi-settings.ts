@@ -4,13 +4,14 @@ import { dirname } from 'node:path';
 
 const fields = ['preset', 'input', 'peak', 'saved', 'cache', 'compact', 'native', 'offload'] as const;
 type Field = typeof fields[number];
-export type Preferences = { footer: Field[]; tight: boolean; automatic?: boolean };
+export type Preferences = { footer: Field[]; tight: boolean; automatic?: boolean; learning?: 'relearn' | 'remember' };
 export const defaults: Preferences = { footer: [...fields], tight: false, automatic: true };
 
 export function loadPreferences(file: string): Preferences {
   if (!existsSync(file)) return defaults;
   const value = JSON.parse(readFileSync(file, 'utf8'));
   if (!Array.isArray(value.footer) || !value.footer.every((f: Field) => fields.includes(f)) ||
+      (value.learning !== undefined && !['relearn', 'remember'].includes(value.learning)) ||
       typeof value.tight !== 'boolean') throw Error('Invalid Penro settings');
   return value;
 }
@@ -64,12 +65,16 @@ export async function settings(ctx: Context, file: string, core: { readonly pres
   for (;;) {
     const labels = fields.map(f => (f === 'preset' ? 'Show preset' : f) + ': ' + (prefs.footer.includes(f) ? 'on' : 'off'));
     const spacing = 'Separator: ' + (prefs.tight ? 'tight' : 'spaced');
+    const learning = 'Session learning: ' + (prefs.learning ?? 'relearn');
+    const modes = ['Relearn — start fresh', 'Remember — reuse session estimates'];
     const preset = 'Preset: ' + core.preset;
-    const choices = page === 'Footer' ? [...labels, spacing, 'Restore footer defaults', 'Back']
+    const choices = page === 'Session learning' ? [...modes, 'Back']
+      : page === 'Footer' ? [...labels, spacing, 'Restore footer defaults', 'Back']
       : page === 'Preset' ? [...presets, 'Back']
-      : [preset, 'Footer', 'Done'];
+      : [preset, 'Footer', learning, 'Done'];
     const choice = await select(ctx, page, choices, anchor);
     if (!choice || choice === 'Done') return;
+    if (choice === learning) { page = 'Session learning'; continue; }
     if (choice === 'Back') { page = 'Settings'; continue; }
     if (choice === preset) { page = 'Preset'; continue; }
     if (choice === 'Footer') { page = 'Footer'; continue; }
@@ -81,7 +86,10 @@ export async function settings(ctx: Context, file: string, core: { readonly pres
       continue;
     }
     const field = fields[labels.indexOf(choice)];
-    if (choice === 'Restore footer defaults') prefs = { ...prefs, ...defaults };
+    if (modes.includes(choice)) {
+      prefs = { ...prefs, learning: choice === modes[0] ? 'relearn' : 'remember' };
+      page = 'Settings';
+    } else if (choice === 'Restore footer defaults') prefs = { ...prefs, ...defaults };
     else if (choice === spacing) prefs = { ...prefs, tight: !prefs.tight, automatic: false };
     else if (field) prefs = { ...prefs, automatic: false, footer: prefs.footer.includes(field)
       ? prefs.footer.filter(f => f !== field) : [...prefs.footer, field] };

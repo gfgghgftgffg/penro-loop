@@ -51,6 +51,17 @@ Footer changes apply immediately and persist in `penro-loop.json` in the Pi agen
 Penro and active notices stay visible. The detailed panel is independent. **Restore footer defaults**
 returns to the original layout. The menu uses Starline when available or Pi's native selector.
 
+**Session learning** in `/penro settings` controls what happens on resume or `/reload`:
+
+- **relearn** (default): start with fresh estimates. Useful after a model or workload change,
+  when earlier reuse and compression patterns may no longer predict future work.
+- **remember**: warm-start the same session and preset from local estimates of reuse,
+  offload rereads, growth, compaction costs and ratios. Useful when resuming a long-running task.
+  Enabling it saves current estimates. Disabling it clears this session's snapshot, not live estimates.
+
+The choice persists across Pi sessions. Switching presets still resets learning; `paper-v1` always
+starts cold. A warm start does not restore in-flight work, pending reads, usage or controller latches.
+
 ## Use with DeepSeek Harness (`dsh`)
 
 Penro Loop ships a native [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`@deepseek-ai/dsh >=0.3.0-rc.4`) Cordis bundle (`cordis.patch.yml` + `penro-loop` + `penro-loop/client`) with zero host runtime dependencies:

@@ -1,4 +1,6 @@
 import { PenroLoop, type ContextOptions } from '../src/spi.ts';
+import { learning } from '../src/engine.ts';
+import type { Preferences } from './pi-settings.ts';
 import { SessionCache } from './pi-cache.ts';
 
 function counters(cache: SessionCache) {
@@ -23,10 +25,52 @@ export class PiSession extends PenroLoop {
   private readonly cache: SessionCache;
   private readonly base: ReturnType<typeof counters>;
 
-  constructor(options: ContextOptions) {
+  private readonly estimates: SessionCache;
+  private remember = false;
+  private lastSnapshot = '';
+
+  constructor(options: ContextOptions, mode?: Preferences['learning']) {
     super(options);
     this.cache = new SessionCache(options.directory, options.session, 'counters');
     this.base = counters(this.cache);
+    this.estimates = new SessionCache(options.directory, options.session, 'learning');
+    this.remember = mode === 'remember';
+    if (this.remember && this.preset !== 'paper-v1') learning.get(this)!.restore(this.estimates.read());
+  }
+
+  setLearning(mode: Preferences['learning']) {
+    this.remember = mode === 'remember';
+    this.lastSnapshot = '';
+    if (this.remember) this.saveLearning();
+    else this.estimates.clear();
+  }
+
+  private saveLearning() {
+    if (!this.remember || this.preset === 'paper-v1') return;
+    const snapshot = learning.get(this)!.snapshot();
+    const key = JSON.stringify(snapshot);
+    if (key !== this.lastSnapshot && this.estimates.write(snapshot)) this.lastSnapshot = key;
+  }
+
+  override setPreset(...args: Parameters<PenroLoop['setPreset']>) {
+    const previous = this.preset;
+    super.setPreset(...args);
+    if (this.remember && previous !== this.preset) {
+      this.estimates.clear();
+      this.lastSnapshot = '';
+    }
+  }
+
+  override buildTransientNotice(newTurn = false) {
+    const notice = super.buildTransientNotice(newTurn);
+    this.saveLearning();
+    return notice;
+  }
+
+  override recover(id: string) {
+    const originals = super.recover(id);
+    this.saveLearning();
+    return originals;
   }
 
   private totals(live: ReturnType<PenroLoop['status']>) {
@@ -46,17 +90,22 @@ export class PiSession extends PenroLoop {
   override replace(...args: Parameters<PenroLoop['replace']>) {
     const result = super.replace(...args);
     this.cache.write(this.totals(super.status()));
+    this.saveLearning();
     return result;
   }
 
   override nativeCompacted(...args: Parameters<PenroLoop['nativeCompacted']>) {
     super.nativeCompacted(...args);
     this.cache.write(this.totals(super.status()));
+    this.saveLearning();
   }
 
   override maybeOffloadToolOutput(...args: Parameters<PenroLoop['maybeOffloadToolOutput']>) {
     const result = super.maybeOffloadToolOutput(...args);
-    if (result) this.cache.write(this.totals(super.status()));
+    if (result) {
+      this.cache.write(this.totals(super.status()));
+      this.saveLearning();
+    }
     return result;
   }
 }

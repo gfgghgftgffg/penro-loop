@@ -211,7 +211,7 @@ export function createPiExtension(options: PiOptions = {}) {
     let prefs = defaults;
     try { prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
     let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
-    let active: PenroLoop | undefined,
+    let active: PiSession | undefined,
       identity = '',
       newTurn = false,
       lastAssistant: string | undefined;
@@ -292,7 +292,7 @@ export function createPiExtension(options: PiOptions = {}) {
             });
           }
         }
-        active = new PiSession({ ...options, session, directory, workspace, ...settings });
+        active = new PiSession({ ...options, session, directory, workspace, ...settings }, prefs.learning);
         identity = directory;
         noticeKind = '';
         action = '';
@@ -435,9 +435,10 @@ export function createPiExtension(options: PiOptions = {}) {
       noticeKind = '';
       refresh(ctx, core);
     });
-    async function openSettings(ctx: Host, core: PenroLoop, anchor?: unknown) {
+    async function openSettings(ctx: Host, core: PiSession, anchor?: unknown) {
       try {
         const warning = await settings(ctx, file, core, next => {
+          if (prefs.learning !== next.learning) core.setLearning(next.learning);
           prefs = next;
           refresh(ctx, core);
         }, anchor);
