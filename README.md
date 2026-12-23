@@ -119,9 +119,9 @@ Across five matched 145Q cross-window pairs (including model calls, tool executi
 ## Release tracks (`main` vs. `ai-preview`)
 
 - **`main` (Human-reviewed stable)**: Every release on `main` (`v1.x.y` tags and npm `latest`) is reviewed by the maintainer before merging. Use `main` for production and reproducible benchmarks.
-- **`ai-preview` (AI-reviewed rapid preview)**: Community bug fixes and low-risk improvements land here faster after passing dual-AI review and the full offline verification suite (`npm run verify:all`). Changes on `ai-preview` are periodically audited as a batch by the maintainer before promotion to `main`.
-  - Try `ai-preview` on Pi: `pi install git:github.com/muzhi-xie/penro-loop@ai-preview`
-  - Try `ai-preview` on DSH: `dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git#ai-preview`
+- **`ai-preview` (AI-reviewed rapid preview)**: Community bug fixes and low-risk improvements land here faster after passing dual-AI review and the full offline verification suite (`npm run verify:all`), and can be reverted cleanly if needed. Changes on `ai-preview` are periodically audited as a batch by the maintainer before promotion to `main`.
+  - Try `ai-preview` on Pi: `pi install npm:penro-loop@ai-preview` (or `pi install git:github.com/muzhi-xie/penro-loop@ai-preview`)
+  - Try `ai-preview` on DSH: `dsh plugin add penro-loop@ai-preview` (or `dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git#ai-preview`)
 
 ## Offline verification
 
