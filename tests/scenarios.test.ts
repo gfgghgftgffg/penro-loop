@@ -256,4 +256,37 @@ test('Scenario 6 · Hot-path performance guard: sync + notice stays fast without
     avgMs < 50,
     `Hot-path sync+notice regressed: avg ${avgMs.toFixed(1)} ms/step over 240-message history (budget < 50 ms/step)`,
   );
+
+  // Also guard repeated summary-fold depth against O(N^2) recursive source expansion
+  const foldSession = session(t);
+  const foldLoop = new PenroLoop({
+    preset: 'latest',
+    session: foldSession.session,
+    directory: foldSession.directory,
+    workspace: foldSession.workspace,
+    usableWindow: 450000,
+    tokenEstimator: (s) => Math.ceil(s.length / 4),
+  });
+  const foldHistory: any[] = [
+    { id: 'fu0', role: 'user', content: 'Seed' },
+    { id: 'fa0', role: 'assistant', content: 'Initial detailed work '.repeat(40) },
+    { id: 'fu1', role: 'user', content: 'Keep going' },
+  ];
+  foldLoop.sync(foldHistory);
+  for (let depth = 1; depth <= 40; depth++) {
+    const target = foldLoop.view()[0].id;
+    foldLoop.replace([{ start_id: target, text: `Folded summary depth ${depth}` }]);
+    foldHistory.push(
+      { id: `fa${depth}`, role: 'assistant', content: `Work ${depth} ` + 'data '.repeat(20) },
+      { id: `fu${depth + 1}`, role: 'user', content: `Next ${depth}` },
+    );
+    foldLoop.sync(foldHistory);
+  }
+  const foldStart = performance.now();
+  for (let i = 0; i < 10; i++) foldLoop.sync(foldHistory);
+  const foldAvgMs = (performance.now() - foldStart) / 10;
+  assert.ok(
+    foldAvgMs < 50,
+    `Repeated-fold sync regressed: avg ${foldAvgMs.toFixed(1)} ms/sync at depth 40 (budget < 50 ms/sync)`,
+  );
 });
