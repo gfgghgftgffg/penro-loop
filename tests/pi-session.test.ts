@@ -67,7 +67,16 @@ test('oversized cache file is ignored cleanly and Pi adapter preserves counters 
   const o = session(t);
   const oversized = join(o.directory, 'penro-counters.json');
   mkdirSync(o.directory, { recursive: true });
-  writeFileSync(oversized, 'x'.repeat(70 * 1024));
+  // Valid JSON exceeding the 64 KiB cap (would otherwise parse cleanly if the size guard were absent)
+  const validCounters = {
+    compaction_count: 5, local_compaction_count: 5, native_compaction_count: 0,
+    append_count: 5, fold_count: 0, delete_count: 0, compactionSavedTokens: 1000,
+    bash_ingress_offload_count: 0, bash_ingress_saved_tokens: 0,
+  };
+  writeFileSync(
+    oversized,
+    JSON.stringify({ version: 1, session: o.session, value: validCounters, pad: ' '.repeat(70 * 1024) }),
+  );
   assert.equal(new PiSession(o).status().compaction_count, 0);
 
   let id = 'parent', core!: PenroLoop, cmd!: Function;

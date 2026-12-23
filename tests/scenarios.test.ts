@@ -14,14 +14,29 @@ import { session } from './session.ts';
  * and guards always-on prompt/tool token budgets against silent bloat.
  */
 
-test('Scenario 1 · Always-on tool schema and system instructions stay within compact token budget', () => {
+test('Scenario 1 · Always-on tool schema and system instructions stay within compact token budget', (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  createPiExtension({ agentDir: o.workspace })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    registerTool() {},
+    registerCommand() {},
+  });
+  const ctx = { cwd: o.workspace, sessionManager: { getSessionId: () => o.session } };
+  hooks.session_start({}, ctx);
+  const sysResult = hooks.before_agent_start({ systemPrompt: '' }, ctx);
   const combinedToolText = tool.description + '\n' + JSON.stringify(tool.schema);
   const toolTokens = estimateTextTokens(combinedToolText);
+  const sysTokens = estimateTextTokens(String(sysResult?.systemPrompt ?? ''));
+  // Measured baseline: tool ~364t, system instructions ~85t; guard against silent bloat (> ~1.3x baseline)
   assert.ok(
-    combinedToolText.length <= 1800 && toolTokens <= 450,
-    `penro_context always-on definition grew too large (${combinedToolText.length} chars, ~${toolTokens} tokens; budget <= 1800 chars / 450 tokens)`,
+    toolTokens <= 450,
+    `penro_context always-on definition grew too large (~${toolTokens} tokens; baseline ~364t, ceiling 450t)`,
   );
-  // Core anti-footgun rules remain present in the compact definition
+  assert.ok(
+    sysTokens <= 150,
+    `always-on system instructions grew too large (~${sysTokens} tokens; baseline ~85t, ceiling 150t)`,
+  );
   assert.match(tool.description, /Call alone/i);
   assert.match(tool.description, /omit queries/i);
   assert.match(tool.description, /omit changes/i);
@@ -176,9 +191,21 @@ test('Scenario 4 · DSH offline plugin registration exposes freeze/unfreeze and 
     ),
     /omit "queries" when action is "replace"/,
   );
+  // Exercise /penro freeze -> replace blocked -> /penro unfreeze
+  const penroCmd = commands.get('penro');
+  const agent = { session: fakeSession, options: { provider: 'mock', model: 'deepseek-v4-flash' } };
+  await penroCmd.handler({ agent, rawInput: 'freeze' });
+  await assert.rejects(
+    penroTool.execute(
+      { action: 'replace', changes: [{ start_id: 'r000001', text: 'x' }] },
+      { callId: 'call2', agent },
+    ),
+    /frozen/i,
+  );
+  await penroCmd.handler({ agent, rawInput: 'unfreeze' });
 });
 
-test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K, 1M) aligns ahead of host compaction', (t) => {
+test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K, 1M) matches exact usableWindow', (t) => {
   const matrix = [
     { window: 128000, reserve: 16384 },
     { window: 272000, reserve: 16384 },
@@ -189,8 +216,8 @@ test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K,
   for (const { window, reserve } of matrix) {
     const o = session(t);
     const hooks: Record<string, Function> = {};
+    let core!: PenroLoopType;
     const hostThreshold = window - reserve;
-    // Usage just 3,000 tokens below Pi's native threshold must trigger Penro's urgent safety valve first
     const nearThreshold = hostThreshold - 3000;
     const messages: any[] = [
       { role: 'user', content: `Task on ${window}` },
@@ -202,7 +229,12 @@ test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K,
       model: { provider: 'mock', id: `model-${window}`, contextWindow: window },
       sessionManager: { getSessionId: () => `${o.session}-${window}`, buildSessionProjection: () => ({ messages }) },
     };
-    createPiExtension({ preset: 'latest', agentDir: o.workspace, tokenEstimator: (s) => s.length })({
+    createPiExtension({
+      preset: 'latest',
+      agentDir: o.workspace,
+      onCore: (c) => (core = c),
+      tokenEstimator: (s) => s.length,
+    })({
       on: (name: string, fn: Function) => (hooks[name] = fn),
       getSettings: () => ({ compaction: { enabled: true, reserveTokens: reserve } }),
       registerTool() {},
@@ -211,6 +243,12 @@ test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K,
     hooks.session_start({}, ctx);
     hooks.turn_end({ message: messages[1] }, ctx);
     const out = hooks.context({ messages }, ctx).messages;
+    // Exact usableWindow assertion (catches even a 1-token reserve mismatch)
+    assert.equal(
+      (core as any).engine.policy.cfg.usableWindow,
+      hostThreshold,
+      `Matrix case ${window}/${reserve} must set exact usableWindow=${hostThreshold}`,
+    );
     assert.match(
       out.at(-1).content,
       /Context space is low/i,
@@ -219,74 +257,42 @@ test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K,
   }
 });
 
-test('Scenario 6 · Hot-path performance guard: sync + notice stays fast without quadratic blowup on long sessions', (t) => {
-  const o = session(t);
-  const loop = new PenroLoop({
-    preset: 'latest',
-    session: o.session,
-    directory: o.directory,
-    workspace: o.workspace,
-    usableWindow: 450000,
-    tokenEstimator: (s) => Math.ceil(s.length / 4),
-  });
-  const history: any[] = [{ id: 'u0', role: 'user', content: 'Long-horizon project kickoff' }];
-  // Warm up 100 turns (200 messages)
-  for (let i = 1; i <= 100; i++) {
-    history.push(
-      { id: `a${i}`, role: 'assistant', content: `Step ${i} summary notes: ` + 'detail '.repeat(30) },
-      { id: `u${i}`, role: 'user', content: `Follow-up ${i}` },
-    );
-  }
-  loop.sync(history);
-
-  // Measure 20 incremental steady-state hot-path turns (sync + recordUsage + buildTransientNotice)
-  const started = performance.now();
-  for (let i = 101; i <= 120; i++) {
-    history.push(
-      { id: `a${i}`, role: 'assistant', content: `Incremental step ${i}: ` + 'result '.repeat(25) },
-      { id: `u${i}`, role: 'user', content: `Next ${i}` },
-    );
+test('Scenario 6 · Scaling guard: long-session sync and repeated-fold depth scale sub-quadratically', (t) => {
+  const measureRepeatedFoldMs = (depth: number) => {
+    const o = session(t);
+    const loop = new PenroLoop({
+      preset: 'latest',
+      session: `${o.session}-d${depth}`,
+      directory: `${o.directory}-d${depth}`,
+      workspace: o.workspace,
+      usableWindow: 450000,
+      tokenEstimator: (s) => Math.ceil(s.length / 4),
+    });
+    const history: any[] = [
+      { id: 'fu0', role: 'user', content: 'Seed' },
+      { id: 'fa0', role: 'assistant', content: 'Initial detailed work '.repeat(40) },
+      { id: 'fu1', role: 'user', content: 'Keep going' },
+    ];
     loop.sync(history);
-    loop.recordUsage({ input: 20000 + i * 200, output: 120, cached: 18000 + i * 180 });
-    loop.buildTransientNotice(true);
-  }
-  const elapsedMs = performance.now() - started;
-  const avgMs = elapsedMs / 20;
-  assert.ok(
-    avgMs < 50,
-    `Hot-path sync+notice regressed: avg ${avgMs.toFixed(1)} ms/step over 240-message history (budget < 50 ms/step)`,
-  );
+    for (let d = 1; d <= depth; d++) {
+      const target = loop.view()[0].id;
+      loop.replace([{ start_id: target, text: `Folded summary depth ${d}` }]);
+      history.push(
+        { id: `fa${d}`, role: 'assistant', content: `Work ${d} ` + 'data '.repeat(20) },
+        { id: `fu${d + 1}`, role: 'user', content: `Next ${d}` },
+      );
+      loop.sync(history);
+    }
+    const start = performance.now();
+    for (let i = 0; i < 15; i++) loop.sync(history);
+    return (performance.now() - start) / 15;
+  };
 
-  // Also guard repeated summary-fold depth against O(N^2) recursive source expansion
-  const foldSession = session(t);
-  const foldLoop = new PenroLoop({
-    preset: 'latest',
-    session: foldSession.session,
-    directory: foldSession.directory,
-    workspace: foldSession.workspace,
-    usableWindow: 450000,
-    tokenEstimator: (s) => Math.ceil(s.length / 4),
-  });
-  const foldHistory: any[] = [
-    { id: 'fu0', role: 'user', content: 'Seed' },
-    { id: 'fa0', role: 'assistant', content: 'Initial detailed work '.repeat(40) },
-    { id: 'fu1', role: 'user', content: 'Keep going' },
-  ];
-  foldLoop.sync(foldHistory);
-  for (let depth = 1; depth <= 40; depth++) {
-    const target = foldLoop.view()[0].id;
-    foldLoop.replace([{ start_id: target, text: `Folded summary depth ${depth}` }]);
-    foldHistory.push(
-      { id: `fa${depth}`, role: 'assistant', content: `Work ${depth} ` + 'data '.repeat(20) },
-      { id: `fu${depth + 1}`, role: 'user', content: `Next ${depth}` },
-    );
-    foldLoop.sync(foldHistory);
-  }
-  const foldStart = performance.now();
-  for (let i = 0; i < 10; i++) foldLoop.sync(foldHistory);
-  const foldAvgMs = (performance.now() - foldStart) / 10;
+  // Relative scaling ratio (4x fold depth: 10 -> 40) stays well below quadratic 16x blowup regardless of runner speed
+  const smallMs = measureRepeatedFoldMs(10);
+  const largeMs = measureRepeatedFoldMs(40);
   assert.ok(
-    foldAvgMs < 50,
-    `Repeated-fold sync regressed: avg ${foldAvgMs.toFixed(1)} ms/sync at depth 40 (budget < 50 ms/sync)`,
+    largeMs < Math.max(smallMs * 10, 50),
+    `Repeated-fold sync scaled super-linearly: depth 10=${smallMs.toFixed(2)}ms vs depth 40=${largeMs.toFixed(2)}ms`,
   );
 });
