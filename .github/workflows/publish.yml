@@ -4,16 +4,34 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      dist_tag:
+        description: 'npm dist-tag (latest = human-reviewed main only; ai-preview = prerelease preview)'
+        required: true
+        default: 'ai-preview'
+        type: choice
+        options:
+          - ai-preview
+          - latest
+
+concurrency:
+  group: npm-publish-${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
-    name: Verify and publish to npm
+  verify:
+    name: Verify and pack package
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -22,20 +40,144 @@ jobs:
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
       - name: Install locked dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm run build
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run verify:paper
-      - run: npm run verify:latest
-      - run: node examples/custom-agent-loop.ts
-      - name: Check package files and history for sensitive data
-        run: python3 scripts/security_audit.py
-      - name: Publish package via npm Trusted Publishing
-        run: npm publish --provenance --access public
+      - name: Run full offline verification and security audit
+        run: npm run verify:all
+      - name: Validate release target, version, and dist-tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.dist_tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          TAG="latest"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$IS_PRERELEASE" = "true" ]; then
+            TAG="ai-preview"
+          fi
+
+          PKG_VER=$(node -p "require('./package.json').version")
+          if ! [[ "$PKG_VER" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?(\+([0-9A-Za-z.-]+))?$ ]]; then
+            echo "Invalid SemVer version in package.json: '$PKG_VER'" >&2
+            exit 1
+          fi
+          CORE_VER="${BASH_REMATCH[1]}"
+          PRERELEASE="${BASH_REMATCH[3]}"
+
+          if [ "$TAG" = "latest" ]; then
+            # Stable publishes must descend from origin/main and never carry a prerelease suffix.
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "Refusing to publish stable 'latest' from non-main ref '$GITHUB_REF'." >&2
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "Refusing to publish stable 'latest': commit '$GITHUB_SHA' is not on origin/main." >&2
+              exit 1
+            fi
+            if [ -n "$PRERELEASE" ]; then
+              echo "Refusing to publish prerelease version '$PKG_VER' to stable 'latest'." >&2
+              exit 1
+            fi
+            if [ "$EVENT_NAME" = "release" ] && [ "$RELEASE_TAG" != "v${PKG_VER}" ]; then
+              echo "Release tag '$RELEASE_TAG' does not match package.json version 'v${PKG_VER}'." >&2
+              exit 1
+            fi
+            FINAL_VER="$PKG_VER"
+          else
+            # Preview publishes always stamp a unique prerelease version so retries never collide and never touch latest.
+            FINAL_VER="${CORE_VER}-ai.${RUN_NUMBER}.${RUN_ATTEMPT}.${GITHUB_SHA:0:7}"
+            npm version "$FINAL_VER" --no-git-tag-version
+          fi
+
+          echo "dist_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$FINAL_VER" >> "$GITHUB_OUTPUT"
+      - name: Pack verified tarball
+        id: pack
+        run: |
+          TARBALL=$(npm pack --silent | tail -n 1)
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ steps.pack.outputs.tarball }}
+          retention-days: 1
+
+  publish:
+    name: Publish verified tarball to npm
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - name: Validate tarball manifest and enforce fail-closed downgrade protection
+        env:
+          DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+          TARBALL: ${{ needs.verify.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          PKG_JSON=$(tar -xOf "$TARBALL" package/package.json)
+          PKG_JSON="$PKG_JSON" EXPECTED_VERSION="$EXPECTED_VERSION" node -e '
+            const pkg = JSON.parse(process.env.PKG_JSON);
+            if (pkg.version !== process.env.EXPECTED_VERSION) {
+              throw new Error(`Tarball version ${pkg.version} !== expected ${process.env.EXPECTED_VERSION}`);
+            }
+            if (pkg.tag !== undefined || pkg.publishConfig?.tag !== undefined) {
+              throw new Error("Refusing tarball with manifest-level tag or publishConfig.tag");
+            }
+          '
+          if [ "$DIST_TAG" = "latest" ]; then
+            CURRENT_LATEST=$(npm view penro-loop dist-tags.latest --json | node -e '
+              const raw = require("node:fs").readFileSync(0, "utf8").trim();
+              const parsed = raw ? JSON.parse(raw) : "";
+              if (typeof parsed !== "string" || !parsed) {
+                throw new Error("Could not resolve current npm latest version (fail closed)");
+              }
+              process.stdout.write(parsed);
+            ')
+            CURRENT_LATEST="$CURRENT_LATEST" EXPECTED_VERSION="$EXPECTED_VERSION" node -e '
+              const parse = (v) => v.split("+")[0].split("-")[0].split(".").map(Number);
+              const cur = parse(process.env.CURRENT_LATEST);
+              const next = parse(process.env.EXPECTED_VERSION);
+              for (let i = 0; i < 3; i++) {
+                if (next[i] > cur[i]) process.exit(0);
+                if (next[i] < cur[i]) {
+                  throw new Error(`Refusing downgrade: ${process.env.EXPECTED_VERSION} < latest ${process.env.CURRENT_LATEST}`);
+                }
+              }
+              throw new Error(`Refusing duplicate publish: ${process.env.EXPECTED_VERSION} === latest ${process.env.CURRENT_LATEST}`);
+            '
+          fi
+      - name: Publish via npm Trusted Publishing
+        env:
+          DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+          TARBALL: ${{ needs.verify.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          if [ "$DIST_TAG" = "latest" ]; then
+            npm publish "$TARBALL" --provenance --access public
+          else
+            npm publish "$TARBALL" --tag "$DIST_TAG" --provenance --access public
+          fi

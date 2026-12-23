@@ -5,13 +5,21 @@
 - **Never** add runtime imports of Pi or TypeBox. Keep session archives out of the package.
 - **Never** push directly to `main`. Always cut a new branch and land GitHub changes via PR or merge.
 
-## Open-source maintenance & publication boundary
+## Open-source engineering contracts & publication boundary
 
+- **Release tracks**: `main` is the maintainer-reviewed stable branch (never push directly); `ai-preview` is the rapid preview branch for testing verified changes before promotion to `main`.
+- **Engineering standards**:
+  - **Root-cause & sibling-class fixes**: identify the underlying root cause behind any bug or PR and address sibling failure classes across hosts (Pi, DSH, SPI) rather than patching single symptoms.
+  - **4-layer responsibility split**: keep core economics & archive integrity in `src/`; keep host protocol/settings/UI translation in `integrations/`; leave filesystem sandboxing, auth, and execution isolation to the host harness; resolve third-party provider quirks upstream (or isolate temporary shims in a dedicated removable compatibility module rather than hardcoding into main adapters).
+  - **Lean always-on prompts, actionable errors**: keep always-sent tool schemas and system instructions compact (guarded by `tests/scenarios.test.ts`), and put detailed self-healing guidance in on-error messages.
+  - **Scrutinize hardcoded numbers**: justify any hardcoded limit, cutoff, or default threshold with measured data or physical bounds and validate across a multi-scale test matrix (`128K`–`1M` windows, varying reserves, short vs. long sessions).
+  - **Hot-path performance budget**: avoid full-repository scans, redundant full-history rereads, or super-linear per-turn loops in hot paths (`sync`, `context`, `pre-step`, `tool_result`); keep latency guards green in `tests/scenarios.test.ts`.
+  - **Regression coverage**: pair every bug fix with a deterministic offline scenario or regression test.
 - **Keep public**: verified code/SPI/adapters, user-facing usage/support/exit guidance (`README.md`), published paper metrics and offline verification, `SECURITY.md`, `CHANGELOG.md`, and high-level `Roadmap` items.
-- **Keep out of this public repo**: internal engineering TODOs, unvalidated architecture drafts, unpublished research tracks or internal codenames, raw private experiment logs, local paths, and internal infrastructure details.
+- **Keep out of this public repo**: internal engineering TODOs, internal maintenance/triage workflows, unvalidated architecture drafts, unpublished research tracks or internal codenames, raw private experiment logs, local paths, and internal infrastructure details.
 - **Promotion bar**: keep unvalidated behavioral changes out of the default `latest` preset until measured on real trajectories.
 
-Run `npm install` to build the ESM exports. During iteration run `node --test tests/runtime.test.ts` or the affected test file. Before merging or publishing, run `npm run build`, `npm run typecheck`, `npm test`, `npm run verify:paper`, `npm run verify:latest`, `node examples/custom-agent-loop.ts`, and `python3 scripts/security_audit.py` (must report `0 hits`), and manually review the diff against the public boundary above.
+Run `npm install` to build the ESM exports. During iteration run `node --test tests/runtime.test.ts` or the affected test file. Before opening or merging a PR, run `npm run verify:all` (covers `build`, `typecheck`, `test` including offline scenarios, `verify:paper`, `verify:latest`, `examples/custom-agent-loop.ts`, and `security_audit.py` with `0 hits`) and verify the diff against the publication boundary above.
 
 ## Authoritative record index
 
