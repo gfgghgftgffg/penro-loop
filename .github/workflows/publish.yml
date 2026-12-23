@@ -131,6 +131,45 @@ jobs:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
+      - name: Validate tarball manifest and enforce fail-closed downgrade protection
+        env:
+          DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+          TARBALL: ${{ needs.verify.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          PKG_JSON=$(tar -xOf "$TARBALL" package/package.json)
+          PKG_JSON="$PKG_JSON" EXPECTED_VERSION="$EXPECTED_VERSION" node -e '
+            const pkg = JSON.parse(process.env.PKG_JSON);
+            if (pkg.version !== process.env.EXPECTED_VERSION) {
+              throw new Error(`Tarball version ${pkg.version} !== expected ${process.env.EXPECTED_VERSION}`);
+            }
+            if (pkg.tag !== undefined || pkg.publishConfig?.tag !== undefined) {
+              throw new Error("Refusing tarball with manifest-level tag or publishConfig.tag");
+            }
+          '
+          if [ "$DIST_TAG" = "latest" ]; then
+            CURRENT_LATEST=$(npm view penro-loop dist-tags.latest --json | node -e '
+              const raw = require("node:fs").readFileSync(0, "utf8").trim();
+              const parsed = raw ? JSON.parse(raw) : "";
+              if (typeof parsed !== "string" || !parsed) {
+                throw new Error("Could not resolve current npm latest version (fail closed)");
+              }
+              process.stdout.write(parsed);
+            ')
+            CURRENT_LATEST="$CURRENT_LATEST" EXPECTED_VERSION="$EXPECTED_VERSION" node -e '
+              const parse = (v) => v.split("+")[0].split("-")[0].split(".").map(Number);
+              const cur = parse(process.env.CURRENT_LATEST);
+              const next = parse(process.env.EXPECTED_VERSION);
+              for (let i = 0; i < 3; i++) {
+                if (next[i] > cur[i]) process.exit(0);
+                if (next[i] < cur[i]) {
+                  throw new Error(`Refusing downgrade: ${process.env.EXPECTED_VERSION} < latest ${process.env.CURRENT_LATEST}`);
+                }
+              }
+              throw new Error(`Refusing duplicate publish: ${process.env.EXPECTED_VERSION} === latest ${process.env.CURRENT_LATEST}`);
+            '
+          fi
       - name: Publish via npm Trusted Publishing
         env:
           DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
@@ -138,7 +177,6 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$DIST_TAG" = "latest" ]; then
-            # Omit explicit --tag so npm enforces built-in downgrade protection on stable releases.
             npm publish "$TARBALL" --provenance --access public
           else
             npm publish "$TARBALL" --tag "$DIST_TAG" --provenance --access public

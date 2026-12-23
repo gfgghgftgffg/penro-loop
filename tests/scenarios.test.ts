@@ -203,6 +203,19 @@ test('Scenario 4 · DSH offline plugin registration exposes freeze/unfreeze and 
     /frozen/i,
   );
   await penroCmd.handler({ agent, rawInput: 'unfreeze' });
+  const afterUnfreeze = await penroTool.execute(
+    { action: 'find', queries: ['anything'] },
+    { callId: 'call3', agent },
+  );
+  assert.equal(afterUnfreeze.status, 'context_lookup', 'find must work cleanly after /penro unfreeze');
+  await assert.rejects(
+    penroTool.execute(
+      { action: 'replace', changes: [{ start_id: 'r000001', text: 'x' }] },
+      { callId: 'call4', agent },
+    ),
+    (err: Error) => !/frozen/i.test(err.message),
+    'unfrozen session must no longer fail with frozen guard',
+  );
 });
 
 test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K, 1M) matches exact usableWindow', (t) => {
@@ -288,11 +301,42 @@ test('Scenario 6 · Scaling guard: long-session sync and repeated-fold depth sca
     return (performance.now() - start) / 15;
   };
 
-  // Relative scaling ratio (4x fold depth: 10 -> 40) stays well below quadratic 16x blowup regardless of runner speed
+  // 1) Long-session steady-state hot-path check (240 messages)
+  const longSess = session(t);
+  const longLoop = new PenroLoop({
+    preset: 'latest',
+    session: `${longSess.session}-long`,
+    directory: `${longSess.directory}-long`,
+    workspace: longSess.workspace,
+    usableWindow: 450000,
+    tokenEstimator: (s) => Math.ceil(s.length / 4),
+  });
+  const longHistory: any[] = [{ id: 'lu0', role: 'user', content: 'Long kickoff' }];
+  for (let i = 1; i <= 100; i++) {
+    longHistory.push(
+      { id: `la${i}`, role: 'assistant', content: `Step ${i} notes: ` + 'detail '.repeat(30) },
+      { id: `lu${i}`, role: 'user', content: `Follow-up ${i}` },
+    );
+  }
+  longLoop.sync(longHistory);
+  const longStart = performance.now();
+  for (let i = 101; i <= 120; i++) {
+    longHistory.push(
+      { id: `la${i}`, role: 'assistant', content: `Inc ${i}: ` + 'result '.repeat(25) },
+      { id: `lu${i}`, role: 'user', content: `Next ${i}` },
+    );
+    longLoop.sync(longHistory);
+    longLoop.recordUsage({ input: 20000 + i * 200, output: 120, cached: 18000 + i * 180 });
+    longLoop.buildTransientNotice(true);
+  }
+  const longAvgMs = (performance.now() - longStart) / 20;
+  assert.ok(longAvgMs < 50, `Long-session hot path regressed: ${longAvgMs.toFixed(2)} ms/step`);
+
+  // 2) Relative scaling ratio (4x fold depth: 10 -> 40) stays well below quadratic 16x blowup
   const smallMs = measureRepeatedFoldMs(10);
   const largeMs = measureRepeatedFoldMs(40);
   assert.ok(
-    largeMs < Math.max(smallMs * 10, 50),
+    largeMs < Math.max(smallMs * 8, 25),
     `Repeated-fold sync scaled super-linearly: depth 10=${smallMs.toFixed(2)}ms vs depth 40=${largeMs.toFixed(2)}ms`,
   );
 });
