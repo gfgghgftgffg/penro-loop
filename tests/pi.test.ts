@@ -4,6 +4,133 @@ import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolve
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
 
+test('Pi footer settings apply immediately, survive reload and restore defaults', async t => {
+  const o = session(t);
+  let status = '', command: any;
+  const choices: string[] = [];
+  const ctx = {
+    cwd: o.workspace, sessionManager: { getSessionId: () => o.session },
+    ui: {
+      setStatus: (_: string, text: string) => status = text,
+      select: (_: string, labels: string[]) => {
+        const choice = choices.shift();
+        if (choice) assert.ok(labels.includes(choice));
+        return choice;
+      },
+    },
+  };
+  function start() {
+    const hooks: Record<string, Function> = {};
+    createPiExtension({ agentDir: o.workspace, preset: 'latest' })({
+      on: (name: string, hook: Function) => hooks[name] = hook,
+      registerCommand: (_: string, value: unknown) => command = value,
+      registerTool() {},
+    });
+    hooks.session_start({}, ctx);
+  }
+  start();
+  choices.push('Preset: latest', 'paper-v1', 'Preset: paper-v1', 'experimental');
+  await command.handler('settings', ctx);
+  assert.match(status, /^Penro\[experimental\]/);
+  choices.push('Preset: experimental', 'latest', 'Footer', 'Show preset: on', 'input: on', 'peak: on', 'cache: on', 'Separator: spaced');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro·saved 0·compact 0·native 0·offload 0');
+  start();
+  assert.equal(status, 'Penro·saved 0·compact 0·native 0·offload 0');
+  choices.push('Footer', 'saved: on', 'Separator: tight');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro · compact 0 · native 0 · offload 0');
+  choices.push('Footer', 'saved: off', 'Show preset: off', 'input: off', 'peak: off', 'cache: off');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro[latest] · 0/128K (peak —) · saved 0 · cache — · compact 0 · native 0 · offload 0');
+  start();
+  assert.match(status, /cache — · compact 0/);
+  choices.push('Footer', 'Restore footer defaults');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro[latest] · ready · 0/128K');
+});
+
+test('clicking the Starline pill opens settings and unregisters on shutdown', async t => {
+  const o = session(t), hooks: Record<string, Function> = {};
+  let click: Function | undefined, status = '', round = 0;
+  const symbol = Symbol.for('pi-starline.pill-api.v1');
+  const globals = globalThis as Record<symbol, unknown>;
+  const previous = globals[symbol];
+  t.after(() => { if (previous === undefined) delete globals[symbol]; else globals[symbol] = previous; });
+  const anchor = {};
+  globals[symbol] = {
+    version: 1,
+    register(key: string, fn: Function) {
+      assert.equal(key, 'penro-loop');
+      click = fn;
+      return () => { click = undefined; };
+    },
+    showBubble(_: unknown, source: Function, pill: unknown) {
+      assert.equal(pill, anchor);
+      const rows = source().body;
+      if (round === 4) assert.doesNotMatch(status, /native/);
+      return { onClose(close: Function) {
+        close();
+        const choice = ['Preset: latest', 'experimental', 'Footer', 'native: on', 'native: off'][round++];
+        if (choice) rows.find((row: any) => row.text === choice).onSelect();
+      } };
+    },
+  };
+  const ctx = { mode: 'tui', cwd: o.workspace, ui: {
+    select: () => assert.fail('unexpected fallback'),
+    setStatus: (_: string, value: string) => status = value,
+  } };
+  createPiExtension({ agentDir: o.workspace, preset: 'latest' })({
+    on: (name: string, hook: Function) => hooks[name] = hook, registerTool() {},
+  });
+  hooks.session_start({}, ctx);
+  await click!({ ctx, pill: anchor });
+  assert.match(status, /^Penro\[experimental\].*native 0/);
+  assert.equal(round, 6);
+  hooks.session_shutdown({}, ctx);
+  assert.equal(click, undefined);
+});
+
+test('throwing Starline hooks and corrupt settings never break Pi session startup, shutdown, or recovery', async t => {
+  const { writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const o = session(t), hooks: Record<string, Function> = {};
+  const statuses: (string | undefined)[] = [];
+  const notices: string[] = [];
+  let command: any;
+  const symbol = Symbol.for('pi-starline.pill-api.v1');
+  const globals = globalThis as Record<symbol, unknown>;
+  const previous = globals[symbol];
+  t.after(() => { if (previous === undefined) delete globals[symbol]; else globals[symbol] = previous; });
+  globals[symbol] = {
+    version: 1,
+    register() { throw Error('starline register boom'); },
+    showBubble() { throw Error('starline bubble boom'); },
+  };
+  writeFileSync(join(o.workspace, 'penro-loop.json'), '{corrupt');
+  const choices = ['Footer', 'Restore footer defaults', 'Done'];
+  const ctx = {
+    mode: 'tui', cwd: o.workspace, sessionManager: { getSessionId: () => o.session },
+    ui: {
+      setStatus: (_: string, v?: string) => statuses.push(v),
+      setWidget: () => {},
+      notify: (msg: string) => notices.push(msg),
+      select: () => choices.shift(),
+    },
+  };
+  createPiExtension({ agentDir: o.workspace, preset: 'latest' })({
+    on: (name: string, hook: Function) => hooks[name] = hook,
+    registerCommand: (_: string, value: unknown) => command = value,
+    registerTool() {},
+  });
+  hooks.session_start({}, ctx);
+  assert.match(statuses.at(-1) ?? '', /^Penro\[latest\]/);
+  await command.handler('settings', ctx);
+  assert.ok(notices.some(n => /unreadable/i.test(n)), 'corrupt settings should warn and allow recovery');
+  hooks.session_shutdown({}, ctx);
+  assert.equal(statuses.at(-1), undefined);
+});
+
 for (const modern of [true, false])
   test('Pi lifecycle with ' + (modern ? 'session projection' : 'branch fallback'), async (t) => {
     const o = session(t),
