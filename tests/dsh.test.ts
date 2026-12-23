@@ -974,3 +974,27 @@ test('DSH isolation, reload disposers, owner auth, watermarked hydration, and ur
   const dec2 = await runPreStep(urgentAgent, [], 3, 2);
   assert.equal(dec2.messages.length, 0, 'back-to-back tail notice must not stack');
 });
+
+test('DSH client script resets busy and guards stale actions across session switches', () => {
+  const source = readFileSync(join(process.cwd(), 'integrations', 'dsh-client.js'), 'utf8');
+  assert.match(source, /const actionGenRef = useRef\(0\)/);
+  assert.match(source, /actionGenRef\.current \+= 1;[\s\S]*setBusy\(false\);/);
+  assert.match(source, /sessionRef\.current === targetSession && actionGenRef\.current === actionGen\) setBusy\(false\)/);
+});
+
+test('DSH penro_context reports actionable errors when queries and changes are mixed', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, emitSync } = createFakeCordis();
+  createDshPlugin({ dshHome: directory }).apply(ctx);
+  const penroTool = tools.get('penro_context')!;
+  const session = new FakeDshSession('dsh-arg-check', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  await assert.rejects(
+    penroTool.execute({ action: 'replace', queries: ['old'], changes: [] }, { callId: 'c1', agent }),
+    /omit "queries" when action is "replace"/,
+  );
+  await assert.rejects(
+    penroTool.execute({ action: 'find', queries: ['old'], changes: [] }, { callId: 'c2', agent }),
+    /omit "changes" when action is "find"/,
+  );
+});
