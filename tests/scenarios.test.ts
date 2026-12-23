@@ -177,3 +177,83 @@ test('Scenario 4 · DSH offline plugin registration exposes freeze/unfreeze and 
     /omit "queries" when action is "replace"/,
   );
 });
+
+test('Scenario 5 · Multi-scale window & reserve matrix (128K, 272K, 400K, 500K, 1M) aligns ahead of host compaction', (t) => {
+  const matrix = [
+    { window: 128000, reserve: 16384 },
+    { window: 272000, reserve: 16384 },
+    { window: 400000, reserve: 36768 },
+    { window: 500000, reserve: 40000 },
+    { window: 1000000, reserve: 65536 },
+  ];
+  for (const { window, reserve } of matrix) {
+    const o = session(t);
+    const hooks: Record<string, Function> = {};
+    const hostThreshold = window - reserve;
+    // Usage just 3,000 tokens below Pi's native threshold must trigger Penro's urgent safety valve first
+    const nearThreshold = hostThreshold - 3000;
+    const messages: any[] = [
+      { role: 'user', content: `Task on ${window}` },
+      { role: 'assistant', content: 'work '.repeat(3000), usage: { input: nearThreshold, output: 100 } },
+      { role: 'user', content: 'Continue' },
+    ];
+    const ctx = {
+      cwd: o.workspace,
+      model: { provider: 'mock', id: `model-${window}`, contextWindow: window },
+      sessionManager: { getSessionId: () => `${o.session}-${window}`, buildSessionProjection: () => ({ messages }) },
+    };
+    createPiExtension({ preset: 'latest', agentDir: o.workspace, tokenEstimator: (s) => s.length })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      getSettings: () => ({ compaction: { enabled: true, reserveTokens: reserve } }),
+      registerTool() {},
+      registerCommand() {},
+    });
+    hooks.session_start({}, ctx);
+    hooks.turn_end({ message: messages[1] }, ctx);
+    const out = hooks.context({ messages }, ctx).messages;
+    assert.match(
+      out.at(-1).content,
+      /Context space is low/i,
+      `Matrix case ${window}/${reserve} (host threshold ${hostThreshold}) must trigger Penro urgent notice at ${nearThreshold}`,
+    );
+  }
+});
+
+test('Scenario 6 · Hot-path performance guard: sync + notice stays fast without quadratic blowup on long sessions', (t) => {
+  const o = session(t);
+  const loop = new PenroLoop({
+    preset: 'latest',
+    session: o.session,
+    directory: o.directory,
+    workspace: o.workspace,
+    usableWindow: 450000,
+    tokenEstimator: (s) => Math.ceil(s.length / 4),
+  });
+  const history: any[] = [{ id: 'u0', role: 'user', content: 'Long-horizon project kickoff' }];
+  // Warm up 100 turns (200 messages)
+  for (let i = 1; i <= 100; i++) {
+    history.push(
+      { id: `a${i}`, role: 'assistant', content: `Step ${i} summary notes: ` + 'detail '.repeat(30) },
+      { id: `u${i}`, role: 'user', content: `Follow-up ${i}` },
+    );
+  }
+  loop.sync(history);
+
+  // Measure 20 incremental steady-state hot-path turns (sync + recordUsage + buildTransientNotice)
+  const started = performance.now();
+  for (let i = 101; i <= 120; i++) {
+    history.push(
+      { id: `a${i}`, role: 'assistant', content: `Incremental step ${i}: ` + 'result '.repeat(25) },
+      { id: `u${i}`, role: 'user', content: `Next ${i}` },
+    );
+    loop.sync(history);
+    loop.recordUsage({ input: 20000 + i * 200, output: 120, cached: 18000 + i * 180 });
+    loop.buildTransientNotice(true);
+  }
+  const elapsedMs = performance.now() - started;
+  const avgMs = elapsedMs / 20;
+  assert.ok(
+    avgMs < 50,
+    `Hot-path sync+notice regressed: avg ${avgMs.toFixed(1)} ms/step over 240-message history (budget < 50 ms/step)`,
+  );
+});
