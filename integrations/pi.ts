@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { defaults, footer, loadPreferences, settings, starline } from './pi-settings.ts';
 import {
   PenroLoop,
   renderMessages,
@@ -14,7 +15,7 @@ import {
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
-import { tool } from '../src/tool.ts';
+import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
 // Only the host-owned event boundary is dynamic. No SDK resolution at load time.
@@ -272,9 +273,22 @@ export function resolvePiReserveTokens(
   return Math.min(configured, maxReserve);
 }
 
+export function resolvePiAgentDir(configured?: string, envDir = process.env.PI_CODING_AGENT_DIR): string {
+  if (configured?.trim()) return configured.trim();
+  const raw = envDir?.trim();
+  if (!raw) return join(homedir(), '.pi', 'agent');
+  if (raw === '~') return homedir();
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) return join(homedir(), raw.slice(2));
+  return raw;
+}
+
 export function createPiExtension(options: PiOptions = {}) {
   return (pi: Host) => {
     const fallback = randomUUID();
+    const agentDir = resolvePiAgentDir(options.agentDir);
+    const file = join(agentDir, 'penro-loop.json');
+    let prefs = defaults;
+    try { prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
     let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
     let active: PenroLoop | undefined,
       identity = '',
@@ -289,8 +303,8 @@ export function createPiExtension(options: PiOptions = {}) {
       const stats = core.status();
       const title = `Penro[${core.preset}]`;
       const input = `${tokens(stats.input ?? 0)}/${tokens(window)}`;
-      const peak = stats.peakInput !== undefined ? ` (peak ${tokens(stats.peakInput)})` : '';
-      const cachePct = stats.cacheHitRate !== undefined ? ` · cache ${Math.round(stats.cacheHitRate * 100)}%` : '';
+      const peak = stats.peakInput !== undefined ? `(peak ${tokens(stats.peakInput)})` : '';
+      const cachePct = stats.cacheHitRate !== undefined ? `cache ${Math.round(stats.cacheHitRate * 100)}%` : '';
       const offload = stats.bash_ingress_offload_count
         ? `offload ${stats.bash_ingress_offload_count} (-${tokens(stats.bash_ingress_saved_tokens)})`
         : 'offload 0';
@@ -298,11 +312,12 @@ export function createPiExtension(options: PiOptions = {}) {
         ? `⚠ native ${stats.native_compaction_count}`
         : 'native 0';
       const tau = stats.policy_tau.toFixed(1);
-      const details =
-        stats.input === undefined && !stats.compaction_count && !stats.bash_ingress_offload_count
-          ? `ready · ${input}`
-          : `${input}${peak} · saved ${tokens(stats.savedTokens)}${cachePct} · compact ${stats.local_compaction_count} · ${nativeLabel} · offload ${stats.bash_ingress_offload_count}`;
-      ui.setStatus?.('penro-loop', `${title} · ${details}${noticeKind ? ' · ' + noticeKind : ''}`);
+      const ready = stats.input === undefined && !stats.compaction_count && !stats.bash_ingress_offload_count;
+      ui.setStatus?.('penro-loop', footer(prefs, {
+        preset: '[' + core.preset + ']', input, peak, saved: 'saved ' + tokens(stats.savedTokens),
+        cache: cachePct, compact: 'compact ' + stats.local_compaction_count,
+        native: nativeLabel, offload: 'offload ' + stats.bash_ingress_offload_count,
+      }, ready, noticeKind));
       if (!panel || !ui.setWidget) return;
       const nodes = core.view();
       const summaries = nodes.filter((node) => node.text !== undefined).length;
@@ -312,7 +327,7 @@ export function createPiExtension(options: PiOptions = {}) {
           : ` · saved ${tokens(stats.savedTokens)}`;
       const peakPart = stats.peakInput !== undefined ? ` · peak ${tokens(stats.peakInput)}` : '';
       ui.setWidget('penro-loop', [
-        `${title} · active ${input}${peakPart}${logical}${cachePct}`,
+        `${title} · active ${input}${peakPart}${logical}${cachePct ? ' · ' + cachePct : ''}`,
         `compact ${stats.local_compaction_count} (append ${stats.append_count} · fold ${stats.fold_count} · del ${stats.delete_count}) · ${nativeLabel} · summaries ${summaries} · nodes ${nodes.length} · ${offload}`,
         `τ=${tau} · offload_q=${stats.offload_q} · miss=${stats.archive_miss_count} · reread=${stats.offload_reread_count} · reqs ${stats.requests}` +
           (action ? ' · ' + action : ''),
@@ -320,7 +335,7 @@ export function createPiExtension(options: PiOptions = {}) {
     }
     function modelSettingsFor(ctx: Host, model = ctx.model) {
       const window = model?.contextWindow ?? 128000;
-      const agentDir = options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
+      const agentDir = resolvePiAgentDir(options.agentDir);
       const reserve = resolvePiReserveTokens(window, options, pi, ctx, agentDir, model);
       return {
         agentDir,
@@ -379,8 +394,25 @@ export function createPiExtension(options: PiOptions = {}) {
         if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown'].includes(name)) throw error;
       }
     }
+    let unregister: (() => void) | undefined;
+    const disposeStarline = () => {
+      try { unregister?.(); } catch { /* Optional third-party pill cleanup must never block session lifecycle. */ }
+      unregister = undefined;
+    };
     on('session_start', (event, ctx) => {
-      refresh(ctx, coreFor(ctx, event));
+      const core = coreFor(ctx, event);
+      refresh(ctx, core);
+      disposeStarline();
+      try {
+        unregister = starline(ctx)?.register?.('penro-loop', (payload: Host) => {
+          try {
+            const current = payload?.ctx;
+            if (current) return openSettings(current, coreFor(current), payload?.pill);
+          } catch { /* Optional third-party pill click handler must never crash host. */ }
+        });
+      } catch {
+        unregister = undefined;
+      }
     });
     on('model_select', (event, ctx) => {
       // A model selection can precede session_start, which owns fork initialization.
@@ -391,6 +423,7 @@ export function createPiExtension(options: PiOptions = {}) {
       }
     });
     on('session_shutdown', (_, ctx) => {
+      disposeStarline();
       panel = false;
       ctx.ui?.setStatus?.('penro-loop', undefined);
       ctx.ui?.setWidget?.('penro-loop', undefined);
@@ -503,14 +536,27 @@ export function createPiExtension(options: PiOptions = {}) {
       noticeKind = '';
       refresh(ctx, core);
     });
+    async function openSettings(ctx: Host, core: PenroLoop, anchor?: unknown) {
+      try {
+        const warning = await settings(ctx, file, core, next => {
+          prefs = next;
+          refresh(ctx, core);
+        }, anchor);
+        if (warning) ctx.ui?.notify?.(warning, 'warning');
+        return warning;
+      } catch {
+        ctx.ui?.notify?.('Could not read or save Penro settings: ' + file, 'error');
+      }
+    }
     pi.registerCommand?.('penro', {
-      description: 'Penro Loop status, panel on|off or preset latest|paper-v1|experimental',
+      description: 'Penro Loop status, settings, panel on|off or preset latest|paper-v1|experimental',
       handler: async (args: string, ctx: Host) => {
         const cmd = args.trim();
         const core = coreFor(ctx);
-        let message = 'Usage: /penro status | /penro panel on|off | /penro preset latest|paper-v1|experimental';
+        let message = 'Usage: /penro status | /penro settings | /penro panel on|off | /penro preset latest|paper-v1|experimental';
         const value = cmd.split(/\s+/)[1];
         if (!cmd || cmd === 'status') message = 'Penro Loop ' + JSON.stringify(core.status());
+        else if (cmd === 'settings') return openSettings(ctx, core);
         else if (/^(panel|widget)\s+(on|off)$/.test(cmd)) {
           panel = value === 'on';
           if (!panel) ctx.ui?.setWidget?.('penro-loop', undefined);
@@ -533,14 +579,11 @@ export function createPiExtension(options: PiOptions = {}) {
       parameters: tool.schema,
       executionMode: 'sequential',
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
-        if (!args || Object.keys(args).some((key) => !['action', 'queries', 'changes'].includes(key)))
-          throw Error('Invalid penro_context arguments');
+        const actionName = validatePenroContextArgs(args);
         const core = coreFor(ctx),
           messages = projection(ctx);
         if (messages) exchange(messages, core, ctx);
-        if (args.action === 'find') {
-          if (args.changes !== undefined)
-            throw Error('Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).');
+        if (actionName === 'find') {
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
           return {
@@ -548,9 +591,6 @@ export function createPiExtension(options: PiOptions = {}) {
             details: { status: 'context_lookup', self_id: self?.id },
           };
         }
-        if (args.action !== 'replace') throw Error('Invalid penro_context action: expected "find" or "replace".');
-        if (args.queries !== undefined)
-          throw Error('Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).');
         const result = core.replace(args.changes, callId);
         noticeKind = '';
         const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
