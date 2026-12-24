@@ -19,6 +19,7 @@ export type EngineOptions = PolicyOptions & {
   unified: {
     priceRates?: PriceRates;
     pricingCliffTokens?: number;
+    pricingCliffMultiplier?: number;
     cacheWriteMultiplier?: number;
     showTargetK?: boolean;
   };

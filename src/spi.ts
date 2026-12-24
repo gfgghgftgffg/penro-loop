@@ -46,11 +46,13 @@ export function sessionDirectory(agentDir: string, session: string, storageRoot?
   return resolve(agentDir, storageRoot ?? '.penro', session);
 }
 
-function modelSettings(options: HostOptions) {
+function modelSettings(options: HostOptions & { pricingCliffMultiplier?: number }) {
   const window = options.usableWindow ?? 112000;
   if (!Number.isSafeInteger(window) || window <= 0) throw Error('Invalid usable window');
   const rates = resolvePriceRates(options.model, options.priceRates, options.cost);
-  const pricingCliffTokens = options.pricingCliffTokens ?? resolvePricingCliff(options.model);
+  const { pricingCliffMultiplier } = options;
+  const pricingCliffTokens = options.pricingCliffTokens ??
+    (pricingCliffMultiplier === undefined ? resolvePricingCliff(options.model) : undefined);
   const cacheWriteMultiplier =
     options.cacheWriteMultiplier ??
     (options.cost?.cacheWrite && options.cost.input > 0 ? options.cost.cacheWrite / options.cost.input : 1);
@@ -61,7 +63,7 @@ function modelSettings(options: HostOptions) {
       (!Number.isSafeInteger(pricingCliffTokens) || pricingCliffTokens <= 0))
   )
     throw Error('Invalid pricing configuration');
-  return { window, unified: { priceRates: rates, pricingCliffTokens, cacheWriteMultiplier } };
+  return { window, unified: { priceRates: rates, pricingCliffTokens, pricingCliffMultiplier, cacheWriteMultiplier } };
 }
 
 export class PenroLoop {

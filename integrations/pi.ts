@@ -15,6 +15,7 @@ import {
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
+import { piPricing } from './pi-pricing.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
@@ -25,6 +26,8 @@ export type PiOptions = HostOptions & {
   agentDir?: string;
   storageRoot?: string;
   reserveTokens?: number;
+  /** Follow Pi model.cost.tiers. Defaults on for experimental; ignored by paper-v1. */
+  useModelCostTiers?: boolean;
   onCore?: (core: PenroLoop) => void;
 };
 function blocks(m: AgentMessage): Host[] {
@@ -333,23 +336,18 @@ export function createPiExtension(options: PiOptions = {}) {
           (action ? ' · ' + action : ''),
       ]);
     }
-    function modelSettingsFor(ctx: Host, model = ctx.model) {
+    function modelSettingsFor(ctx: Host, model: Host | undefined, session?: PenroLoop) {
       const window = model?.contextWindow ?? 128000;
-      const agentDir = resolvePiAgentDir(options.agentDir);
       const reserve = resolvePiReserveTokens(window, options, pi, ctx, agentDir, model);
       return {
-        agentDir,
-        settings: {
-          model: model?.id ?? options.model,
-          cost: model?.cost ?? options.cost,
-          usableWindow: options.usableWindow ?? Math.max(1, window - reserve),
-        },
+        model: model?.id ?? options.model,
+        ...piPricing(options, model?.cost, session),
+        usableWindow: options.usableWindow ?? Math.max(1, window - reserve),
       };
     }
     function coreFor(ctx: Host, start?: Host) {
       const session =
         ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
-      const { agentDir, settings } = modelSettingsFor(ctx);
       const dirFor = (id: string) =>
         sessionDirectory(
           agentDir,
@@ -357,6 +355,7 @@ export function createPiExtension(options: PiOptions = {}) {
           options.storageRoot,
         );
       const directory = dirFor(session);
+      const settings = modelSettingsFor(ctx, ctx.model, identity === directory ? active : undefined);
       if (!active || identity !== directory) {
         const workspace = ctx.cwd ?? process.cwd();
         if (
@@ -418,7 +417,7 @@ export function createPiExtension(options: PiOptions = {}) {
       // A model selection can precede session_start, which owns fork initialization.
       if (active) {
         const selected = event.model ?? ctx.model;
-        if (selected) active.updateModel(modelSettingsFor(ctx, selected).settings);
+        if (selected) active.updateModel(modelSettingsFor(ctx, selected, active));
         refresh(ctx, active, selected?.contextWindow);
       }
     });

@@ -108,6 +108,7 @@ export class UnifiedExpectedValueEngine {
       ...this.settings,
       usableWindow: this.options.window,
       cliff: this.options.unified.pricingCliffTokens,
+      cliffMultiplier: this.options.unified.pricingCliffMultiplier,
       rates: resolvePriceRates(this.model, this.options.unified.priceRates),
       cacheWriteMultiplier: this.options.unified.cacheWriteMultiplier ?? 1,
     };
