@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 
@@ -20,7 +20,24 @@ export function loadPreferences(file: string): Preferences {
   if (!stat.isFile() || stat.size > MAX_SETTINGS_BYTES) {
     throw Error('Invalid Penro settings');
   }
-  const value = JSON.parse(readFileSync(file, 'utf8'));
+  let raw = '';
+  const fd = openSync(file, 'r');
+  try {
+    const fstat = fstatSync(fd);
+    if (!fstat.isFile() || fstat.size > MAX_SETTINGS_BYTES) throw Error('Invalid Penro settings');
+    const buf = Buffer.alloc(MAX_SETTINGS_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total > MAX_SETTINGS_BYTES) throw Error('Invalid Penro settings');
+    raw = buf.subarray(0, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+  const value = JSON.parse(raw);
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       !Array.isArray(value.footer) || !value.footer.every((f: Field) => fields.includes(f)) ||
       typeof value.tight !== 'boolean' ||
@@ -109,8 +126,12 @@ export async function settings(ctx: Context, file: string, core: { readonly pres
     if (choice === 'Footer') { page = 'Footer'; continue; }
     const selected = presets.find(p => p === choice);
     if (selected) {
-      core.setPreset(selected);
-      apply(prefs);
+      try {
+        core.setPreset(selected);
+        apply(prefs);
+      } catch (err) {
+        ctx.ui?.notify?.(err instanceof Error ? err.message : String(err), 'error');
+      }
       page = 'Settings';
       continue;
     }

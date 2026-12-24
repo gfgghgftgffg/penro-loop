@@ -274,7 +274,8 @@ export function resolvePiReserveTokens(
 }
 
 export function resolvePiAgentDir(configured?: string, envDir = process.env.PI_CODING_AGENT_DIR): string {
-  const raw = configured?.trim() || envDir?.trim();
+  if (configured?.trim()) return configured.trim();
+  const raw = envDir?.trim();
   if (!raw) return join(homedir(), '.pi', 'agent');
   if (raw === '~') return homedir();
   if (raw.startsWith('~/') || raw.startsWith('~\\')) return join(homedir(), raw.slice(2));
@@ -403,8 +404,12 @@ export function createPiExtension(options: PiOptions = {}) {
       refresh(ctx, core);
       disposeStarline();
       try {
-        unregister = starline(ctx)?.register?.('penro-loop', ({ ctx: current, pill }: Host) =>
-          openSettings(current, coreFor(current), pill));
+        unregister = starline(ctx)?.register?.('penro-loop', (payload: Host) => {
+          try {
+            const current = payload?.ctx;
+            if (current) return openSettings(current, coreFor(current), payload?.pill);
+          } catch { /* Optional third-party pill click handler must never crash host. */ }
+        });
       } catch {
         unregister = undefined;
       }
