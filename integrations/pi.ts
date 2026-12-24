@@ -15,7 +15,7 @@ import {
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
-import { tool } from '../src/tool.ts';
+import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
 // Only the host-owned event boundary is dynamic. No SDK resolution at load time.
@@ -566,14 +566,11 @@ export function createPiExtension(options: PiOptions = {}) {
       parameters: tool.schema,
       executionMode: 'sequential',
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
-        if (!args || Object.keys(args).some((key) => !['action', 'queries', 'changes'].includes(key)))
-          throw Error('Invalid penro_context arguments');
+        const actionName = validatePenroContextArgs(args);
         const core = coreFor(ctx),
           messages = projection(ctx);
         if (messages) exchange(messages, core, ctx);
-        if (args.action === 'find') {
-          if (args.changes !== undefined)
-            throw Error('Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).');
+        if (actionName === 'find') {
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
           return {
@@ -581,9 +578,6 @@ export function createPiExtension(options: PiOptions = {}) {
             details: { status: 'context_lookup', self_id: self?.id },
           };
         }
-        if (args.action !== 'replace') throw Error('Invalid penro_context action: expected "find" or "replace".');
-        if (args.queries !== undefined)
-          throw Error('Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).');
         const result = core.replace(args.changes, callId);
         noticeKind = '';
         const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;

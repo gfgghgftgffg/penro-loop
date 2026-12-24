@@ -173,7 +173,8 @@ for (const modern of [true, false])
     });
     for (const [invalid, pattern] of [
       [{ action: 'find' }, /Supply 1–8 nonempty literal search phrases/],
-      [{ action: 'find', queries: ['x'], extra: true }, /Invalid penro_context arguments/],
+      [null, /expected an object with action/],
+      [{ action: 'find', queries: ['x'], extra: true }, /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/],
       [{ action: 'replace' }, /No selected changes/],
       [{ action: 'find', queries: ['x'], changes: [] }, /omit "changes" when action is "find"/],
       [{ action: 'replace', queries: ['x'], changes: [] }, /omit "queries" when action is "replace"/],
