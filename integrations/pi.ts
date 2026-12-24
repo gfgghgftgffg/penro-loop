@@ -273,10 +273,18 @@ export function resolvePiReserveTokens(
   return Math.min(configured, maxReserve);
 }
 
+export function resolvePiAgentDir(configured?: string, envDir = process.env.PI_CODING_AGENT_DIR): string {
+  const raw = configured?.trim() || envDir?.trim();
+  if (!raw) return join(homedir(), '.pi', 'agent');
+  if (raw === '~') return homedir();
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) return join(homedir(), raw.slice(2));
+  return raw;
+}
+
 export function createPiExtension(options: PiOptions = {}) {
   return (pi: Host) => {
     const fallback = randomUUID();
-    const agentDir = options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
+    const agentDir = resolvePiAgentDir(options.agentDir);
     const file = join(agentDir, 'penro-loop.json');
     let prefs = defaults;
     try { prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
@@ -326,7 +334,7 @@ export function createPiExtension(options: PiOptions = {}) {
     }
     function modelSettingsFor(ctx: Host, model = ctx.model) {
       const window = model?.contextWindow ?? 128000;
-      const agentDir = options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
+      const agentDir = resolvePiAgentDir(options.agentDir);
       const reserve = resolvePiReserveTokens(window, options, pi, ctx, agentDir, model);
       return {
         agentDir,

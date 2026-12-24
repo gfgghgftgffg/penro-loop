@@ -6,7 +6,7 @@
 - Persisted session-local Pi telemetry counters (saved tokens, local/native compactions, and offload totals) across resume and reload via bounded best-effort `penro-counters.json` caching with a 64 KiB regular-file guard (#15, #24).
 - Added the `/penro settings` interactive menu and customizable Pi footer layout (with optional zero-dependency Starline status pill hook isolated against third-party errors and corrupt-settings recovery) (#14).
 - Added the DSH plugin market index (`index.json`) backed by npm releases and fixed the DSH Web UI `busy` button state staying stuck across session switches (#12, #19).
-- Unified `penro_context` argument validation across Pi and DSH (`src/tool.ts`) with explicit errors for mutually exclusive `queries`/`changes` and bounded, escaped unexpected-field diagnostics.
+- Unified adapter-side `penro_context` argument validation across Pi and DSH (`src/tool.ts`) with explicit errors for mutually exclusive `queries`/`changes` and bounded, escaped unexpected-field diagnostics.
 - Added unified offline verification (`npm run verify:all` with multi-scale `128K`–`1M` window/reserve and repeated-fold scaling guards) and hardened 2-job npm Trusted Publishing (OIDC) with `main` ancestry, SemVer prerelease formatting, and fail-closed downgrade checks (#13, #24).
 
 ## [1.2.0] - 2026-12-23

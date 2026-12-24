@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 
@@ -7,8 +7,19 @@ type Field = typeof fields[number];
 export type Preferences = { footer: Field[]; tight: boolean; automatic?: boolean };
 export const defaults: Preferences = { footer: [...fields], tight: false, automatic: true };
 
+const MAX_SETTINGS_BYTES = 65536;
+
 export function loadPreferences(file: string): Preferences {
-  if (!existsSync(file)) return defaults;
+  let stat;
+  try {
+    stat = lstatSync(file);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return defaults;
+    throw err;
+  }
+  if (!stat.isFile() || stat.size > MAX_SETTINGS_BYTES) {
+    throw Error('Invalid Penro settings');
+  }
   const value = JSON.parse(readFileSync(file, 'utf8'));
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       !Array.isArray(value.footer) || !value.footer.every((f: Field) => fields.includes(f)) ||
@@ -17,7 +28,11 @@ export function loadPreferences(file: string): Preferences {
     throw Error('Invalid Penro settings');
   }
   const unique = [...new Set<Field>(value.footer)];
-  return { ...value, footer: unique };
+  return {
+    footer: unique,
+    tight: value.tight,
+    ...(value.automatic !== undefined ? { automatic: value.automatic } : {}),
+  };
 }
 
 export function footer(prefs: Preferences, values: Record<Field, string>, ready: boolean, notice: string) {
@@ -38,14 +53,18 @@ export function footer(prefs: Preferences, values: Record<Field, string>, ready:
 type Context = Record<string, any>;
 // Optional Starline menu; plain Pi supplies the same choices via ui.select.
 export function starline(ctx: Context) {
-  const api = (globalThis as Record<symbol, any>)[Symbol.for('pi-starline.pill-api.v1')];
-  return ctx.mode === 'tui' && api?.version === 1 ? api : undefined;
+  try {
+    const api = (globalThis as Record<symbol, any>)[Symbol.for('pi-starline.pill-api.v1')];
+    return ctx.mode === 'tui' && api?.version === 1 ? api : undefined;
+  } catch {
+    return undefined;
+  }
 }
 async function select(ctx: Context, page: string, choices: string[], anchor?: unknown) {
   const title = 'Penro · ' + page;
-  const api = starline(ctx);
-  if (api?.showBubble) {
-    try {
+  try {
+    const api = starline(ctx);
+    if (api?.showBubble) {
       let resolve!: (value: string | undefined) => void;
       const promise = new Promise<string | undefined>(done => { resolve = done; });
       const handle = api.showBubble(ctx, () => ({
@@ -56,9 +75,9 @@ async function select(ctx: Context, page: string, choices: string[], anchor?: un
         handle.onClose(() => queueMicrotask(() => resolve(undefined)));
         return promise;
       }
-    } catch {
-      // Optional Starline UI failed: fall back cleanly to Pi's native selector.
     }
+  } catch {
+    // Optional Starline UI failed: fall back cleanly to Pi's native selector.
   }
   return ctx.ui.select(title, choices) as Promise<string | undefined>;
 }
@@ -96,7 +115,7 @@ export async function settings(ctx: Context, file: string, core: { readonly pres
       continue;
     }
     const field = fields[labels.indexOf(choice)];
-    if (choice === 'Restore footer defaults') prefs = { ...prefs, ...defaults };
+    if (choice === 'Restore footer defaults') prefs = { footer: [...defaults.footer], tight: defaults.tight, automatic: defaults.automatic };
     else if (choice === spacing) prefs = { ...prefs, tight: !prefs.tight, automatic: false };
     else if (field) prefs = { ...prefs, automatic: false, footer: prefs.footer.includes(field)
       ? prefs.footer.filter(f => f !== field) : [...prefs.footer, field] };

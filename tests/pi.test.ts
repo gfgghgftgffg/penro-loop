@@ -92,7 +92,7 @@ test('clicking the Starline pill opens settings and unregisters on shutdown', as
 });
 
 test('throwing Starline hooks and corrupt settings never break Pi session startup, shutdown, or recovery', async t => {
-  const { writeFileSync } = await import('node:fs');
+  const { readFileSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const o = session(t), hooks: Record<string, Function> = {};
   const statuses: (string | undefined)[] = [];
@@ -103,11 +103,12 @@ test('throwing Starline hooks and corrupt settings never break Pi session startu
   const previous = globals[symbol];
   t.after(() => { if (previous === undefined) delete globals[symbol]; else globals[symbol] = previous; });
   globals[symbol] = {
-    version: 1,
+    get version() { throw Error('starline version getter boom'); },
     register() { throw Error('starline register boom'); },
     showBubble() { throw Error('starline bubble boom'); },
   };
-  writeFileSync(join(o.workspace, 'penro-loop.json'), '{corrupt');
+  const settingsFile = join(o.workspace, 'penro-loop.json');
+  writeFileSync(settingsFile, '{corrupt');
   const choices = ['Footer', 'Restore footer defaults', 'Done'];
   const ctx = {
     mode: 'tui', cwd: o.workspace, sessionManager: { getSessionId: () => o.session },
@@ -127,6 +128,27 @@ test('throwing Starline hooks and corrupt settings never break Pi session startu
   assert.match(statuses.at(-1) ?? '', /^Penro\[latest\]/);
   await command.handler('settings', ctx);
   assert.ok(notices.some(n => /unreadable/i.test(n)), 'corrupt settings should warn and allow recovery');
+  const saved = JSON.parse(readFileSync(settingsFile, 'utf8'));
+  assert.equal(saved.automatic, true);
+  assert.equal(saved.tight, false);
+  assert.ok(Array.isArray(saved.footer) && saved.footer.includes('preset'));
+
+  // Oversized (>64 KiB) settings file must be rejected safely without OOM/crash, and unknown keys stripped on load.
+  writeFileSync(settingsFile, ' '.repeat(70000));
+  const { loadPreferences } = await import('../integrations/pi-settings.ts');
+  assert.throws(() => loadPreferences(settingsFile), /Invalid Penro settings/);
+  writeFileSync(settingsFile, JSON.stringify({ footer: ['preset'], tight: true, extra: { deep: 1 } }));
+  assert.deepEqual(loadPreferences(settingsFile), { footer: ['preset'], tight: true });
+
+  // Empty agentDir / tilde expansion never resolves penro-loop.json into cwd.
+  const { homedir } = await import('node:os');
+  const { resolvePiAgentDir } = await import('../integrations/pi.ts');
+  assert.equal(resolvePiAgentDir('   ', ''), join(homedir(), '.pi', 'agent'));
+  assert.equal(resolvePiAgentDir(undefined, '   '), join(homedir(), '.pi', 'agent'));
+  assert.equal(resolvePiAgentDir(undefined, '~/profile'), join(homedir(), 'profile'));
+  assert.equal(resolvePiAgentDir(undefined, '~'), homedir());
+  assert.equal(resolvePiAgentDir('/custom/pi', '~/ignored'), '/custom/pi');
+
   hooks.session_shutdown({}, ctx);
   assert.equal(statuses.at(-1), undefined);
 });
