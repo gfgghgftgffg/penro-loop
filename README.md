@@ -58,10 +58,11 @@ returns to the original layout. The menu uses Starline when available or Pi's na
 On `experimental`, Penro reads Pi's `model.cost.tiers` (including `models.json` overrides).
 The last measured request input, including cache reads and writes, estimates the next request's tier.
 The highest strictly exceeded `inputTokensAbove` applies to the whole request. A fresh session starts
-at base rates. The controller checks both recovery and the next increase. It counts net savings
-across the full span of input that compaction can remove, so a short-lived discount only counts
-for its own width. Equal cache-read prices (including zero) do not create a cliff. This does not
-change Pi billing.
+at base rates. The controller weighs both a return to cheaper input and a delay before the next
+increase. It counts each price only for the interval it covers, including temporary discounts
+and surcharges. Equal cache-read prices (including zero) do not create a cliff. Changing the
+model ID or repricing an affected boundary resets its reminder cooldown; switching providers
+at identical prices does not. This does not change Pi billing.
 
 Custom Pi entry points can pass `useModelCostTiers: true` to `createPiExtension` on `latest`, or
 `false` to opt out. Explicit `priceRates` bypass tier selection. Explicit `pricingCliffTokens` and

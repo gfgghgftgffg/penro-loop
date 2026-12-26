@@ -261,10 +261,11 @@ test('tier cooldown follows model identity and economics, not provider object id
   for (const usableWindow of [128000, 256000, 500000, 1000000]) {
     const card = (cacheRead: number) => ({ ...base, tiers: [{ ...long, inputTokensAbove: 100000, cacheRead }] });
     const f = fixture(t, { usableWindow }, card(0.2));
+    Object.assign(f.ctx.model, { provider: 'A' });
     f.core.recordUsage({ input: 99999, output: 1 });
     const mode = () => { f.config(); return decide(f.core, 99999, 6000).mode; };
     assert.equal(mode(), 'cliff');
-    f.ctx.model.cost = card(0.2);
+    Object.assign(f.ctx.model, { provider: 'B', cost: card(0.2) });
     assert.equal(mode(), 'none');
     f.ctx.model.cost = card(0.4);
     assert.equal(mode(), 'cliff');
@@ -294,6 +295,44 @@ test('recovery integrates all reachable prices, including narrow discounts and s
   assert.equal(recover(0.1, [[95000, 0.4], [100000, 0.2]]).mode, 'none');
 });
 
+test('forward savings account for short spikes and later increases within the delay', t => {
+  const forward = (first: number, next: number) => {
+    const f = fixture(t, {}, { ...base, tiers: [
+      { ...long, inputTokensAbove: 100000, cacheRead: first },
+      { ...long, inputTokensAbove: 100001, cacheRead: next },
+    ] });
+    f.core.recordUsage({ input: 100000, output: 1 });
+    return decide(f.core, 100000, 10000).mode;
+  };
+  assert.equal(forward(0.2, 0.1), 'none');
+  assert.equal(forward(0.1001, 0.2), 'cliff');
+});
+
+test('crossing a tier is not repricing; another tier cannot reuse cooled savings', t => {
+  const card = { ...base, tiers: [{ ...long, inputTokensAbove: 100000 }] };
+  for (const input of [100000, 100001]) {
+    const tiers = input === 100000 ? card.tiers : [...card.tiers,
+      { ...long, inputTokensAbove: 100010, cacheRead: 0.200001 }];
+    const f = fixture(t, {}, { ...card, tiers });
+    f.core.recordUsage({ input, output: 1 });
+    assert.equal(decide(f.core, input, 10000).mode, 'cliff');
+    f.ctx.model.cost = structuredClone({ ...card, tiers });
+    f.core.recordUsage({ input: 100001, output: 1 });
+    f.config();
+    assert.equal(decide(f.core, 100001, 10000).mode, 'none');
+  }
+});
+
+test('activating experimental directly uses the current card before another Pi hook', t => {
+  for (const preset of ['latest', 'paper-v1'] as const) {
+    const { core } = fixture(t, { preset });
+    core.recordUsage({ input: 272001, output: 1 });
+    core.setPreset('experimental');
+    core.status();
+    assert.deepEqual(core['engine']['policy']!['cfg'].rates, [4, 0.2, 15]);
+  }
+});
+
 test('recovery cooldown includes deeper prices but ignores unrelated changes', t => {
   const card = (lower: number, far: number) => ({ ...base, cacheRead: lower, tiers: [
     { ...long, inputTokensAbove: 95000, cacheRead: 0.199 },
@@ -312,15 +351,19 @@ test('recovery cooldown includes deeper prices but ignores unrelated changes', t
 test('zero-write and tiny tier prices preserve economics across currency scales', t => {
   for (const scale of [1, 1e-10, 1e-20]) {
     for (const read of [0, 0.1]) {
-      const f = fixture(t, {}, { input: 2 * scale, output: 10 * scale, cacheRead: read * scale, cacheWrite: 0,
-        tiers: [{ inputTokensAbove: 100000, input: 4 * scale, output: 15 * scale, cacheRead: 0.2 * scale, cacheWrite: 0 }] });
+      const card = { input: 2 * scale, output: 10 * scale, cacheRead: read * scale, cacheWrite: 0,
+        tiers: [{ inputTokensAbove: 100000, input: 4 * scale, output: 15 * scale, cacheRead: 0.2 * scale, cacheWrite: 0 }] };
+      const f = fixture(t, {}, card);
       f.core.recordUsage({ input: 100000, output: 1 });
       assert.equal(f.config().cacheWriteMultiplier, 0);
       assert.equal(decide(f.core, 100000, 10000).mode, 'cliff');
       f.core.recordUsage({ input: 100001, output: 1 });
       assert.equal(f.config().cacheWriteMultiplier, 0);
       assert.equal(f.config().boundaries![0].gain, read === 0 ? 1 : 0.5);
-      assert.equal(decide(f.core, 100001, 10000).mode, 'cliff');
+      assert.equal(decide(f.core, 100001, 10000).mode, 'none'); // same boundary, still cooling
+      const fresh = fixture(t, {}, card);
+      fresh.core.recordUsage({ input: 100001, output: 1 });
+      assert.equal(decide(fresh.core, 100001, 10000).mode, 'cliff');
     }
   }
 });

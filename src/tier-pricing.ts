@@ -46,6 +46,21 @@ export function recoverySavings({ cost, index, unit }: Recovery, input: number, 
   return savings;
 }
 
+/** A reduction delays crossing the next boundary by net tokens. Only the
+ * rates actually encountered during that delay contribute to the benefit. */
+export function forwardSavings({ cost, index, unit }: Recovery, threshold: number, net: number) {
+  const { tiers } = cost;
+  const current = (tiers[index - 1] ?? cost).cacheRead;
+  const end = threshold + net;
+  let savings = 0;
+  for (let i = index; i < tiers.length && tiers[i].inputTokensAbove < end; i++) {
+    const start = Math.max(threshold, tiers[i].inputTokensAbove);
+    const width = Math.min(end, tiers[i + 1]?.inputTokensAbove ?? end) - start;
+    if (width > 0) savings += width * ((tiers[i].cacheRead - current) / unit);
+  }
+  return savings;
+}
+
 export function tierPricing(schedule: TierSchedule, preset: Preset, input: number) {
   const { cost, threshold, writeMultiplier } = schedule;
   if (!cost.enabled(preset)) return;
@@ -98,5 +113,5 @@ export function tierPricing(schedule: TierSchedule, preset: Preset, input: numbe
   }
   const cacheWriteMultiplier = writeMultiplier ?? (current.cacheWrite === undefined ? 1 :
     current.cacheWrite === 0 ? 0 : current.input > 0 ? current.cacheWrite / current.input : 1);
-  return { rates, accountingRates, cacheWriteMultiplier, boundaries, recovery, cliff: undefined };
+  return { rates, accountingRates, cacheWriteMultiplier, boundaries, recovery, schedule, cliff: undefined };
 }

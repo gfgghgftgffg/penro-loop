@@ -15,7 +15,6 @@ import {
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
-import { piPricing } from './pi-pricing.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
@@ -336,19 +335,18 @@ export function createPiExtension(options: PiOptions = {}) {
           (action ? ' · ' + action : ''),
       ]);
     }
-    function modelSettingsFor(ctx: Host, agentDir: string, model: Host | undefined, preset?: PenroLoop['preset']) {
+    function modelSettingsFor(ctx: Host, model = ctx.model) {
       const window = model?.contextWindow ?? 128000;
       const reserve = resolvePiReserveTokens(window, options, pi, ctx, agentDir, model);
       return {
         model: model?.id ?? options.model,
-        cost: piPricing(options, model?.cost, preset),
+        cost: model?.cost ?? options.cost,
         usableWindow: options.usableWindow ?? Math.max(1, window - reserve),
       };
     }
     function coreFor(ctx: Host, start?: Host) {
       const session =
         ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
-      const agentDir = resolvePiAgentDir(options.agentDir);
       const dirFor = (id: string) =>
         sessionDirectory(
           agentDir,
@@ -356,7 +354,7 @@ export function createPiExtension(options: PiOptions = {}) {
           options.storageRoot,
         );
       const directory = dirFor(session);
-      const settings = modelSettingsFor(ctx, agentDir, ctx.model, identity === directory ? active?.preset : undefined);
+      const settings = modelSettingsFor(ctx);
       if (!active || identity !== directory) {
         const workspace = ctx.cwd ?? process.cwd();
         if (
@@ -418,7 +416,7 @@ export function createPiExtension(options: PiOptions = {}) {
       // A model selection can precede session_start, which owns fork initialization.
       if (active) {
         const selected = event.model ?? ctx.model;
-        if (selected) active.updateModel(modelSettingsFor(ctx, resolvePiAgentDir(options.agentDir), selected, active.preset));
+        if (selected) active.updateModel(modelSettingsFor(ctx, selected));
         refresh(ctx, active, selected?.contextWindow);
       }
     });

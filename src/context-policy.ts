@@ -11,7 +11,7 @@ import { POLICY_PRIORS, SessionEstimators } from './policy-estimators.ts';
 export { POLICY_PRIORS, SessionEstimators } from './policy-estimators.ts';
 
 import { policySettings, type PolicyOptions, type RentCost } from './presets.ts';
-import { recoverySavings, type Recovery, type PriceBoundary } from './tier-pricing.ts';
+import { forwardSavings, recoverySavings, tierPricing, type Recovery, type PriceBoundary, type TierSchedule } from './tier-pricing.ts';
 import type { PriceRates } from './policy-types.ts';
 export type { PriceRates } from './policy-types.ts';
 
@@ -29,6 +29,7 @@ export type PolicyConfig = PolicyOptions & {
   model?: string;
   boundaries?: readonly PriceBoundary[];
   recovery?: Recovery;
+  schedule?: TierSchedule;
   accountingRates?: PriceRates;
   rates: PriceRates;
   cacheWriteMultiplier?: number;
@@ -255,7 +256,7 @@ export class PolicyController {
   private justCompacted = false;
   private lastUrgentHeadroom?: number;
   private readonly lastCliffHeadroom = new Map<number, {
-    headroom: number; gain: number; net: number; recovery: number;
+    headroom: number; net: number;
   }>();
   private activeSplitUnlocked = false;
   private foldAuthorized = false;
@@ -287,20 +288,29 @@ export class PolicyController {
     const { preset } = this.settings;
     if (preset === 'paper-v1' || (preset === 'latest' && !prior.boundaries && !cfg.boundaries)) return;
     if (cfg.model !== prior.model || lambda !== this.settings.lambda ||
-        cfg.rates.some((r, i) => r !== prior.rates[i]) ||
-        (cfg.cacheWriteMultiplier ?? 1) !== (prior.cacheWriteMultiplier ?? 1) ||
-        !!cfg.boundaries !== !!prior.boundaries || !!cfg.recovery !== !!prior.recovery) {
+        !!cfg.schedule !== !!prior.schedule || !!cfg.boundaries !== !!prior.boundaries) {
       this.lastCliffHeadroom.clear();
       return;
     }
+    if (cfg.schedule && cfg.schedule.cost === prior.schedule?.cost &&
+        cfg.schedule.threshold === prior.schedule.threshold &&
+        cfg.schedule.writeMultiplier === prior.schedule.writeMultiplier) return;
     for (const [threshold, last] of this.lastCliffHeadroom) {
-      const gain = cfg.boundaries ? cfg.boundaries.find(b => b.threshold === threshold)?.gain
-        : (cfg.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT) - 1;
-      // Reprice only the interval that earned this notice. Unrelated changes
-      // elsewhere in the schedule, or an identical provider refresh, are inert.
-      if (last.gain !== gain || (cfg.recovery && cfg.recovery.cost !== prior.recovery?.cost &&
-          recoverySavings(cfg.recovery, threshold - last.headroom, last.net) !== last.recovery))
-        this.lastCliffHeadroom.delete(threshold);
+      // Compare both schedules at the original decision point: growth across a
+      // boundary changes the active rates but is not a change in the price card.
+      const input = threshold - last.headroom;
+      const economics = (config: PolicyConfig) => {
+        const at = config.schedule && tierPricing(config.schedule, preset, input);
+        const prices = at ?? config;
+        const gain = prices.boundaries ? prices.boundaries.find(b => b.threshold === threshold)?.gain
+          : (config.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT) - 1;
+        const recovery = prices.recovery;
+        return [...prices.rates, prices.cacheWriteMultiplier ?? 1, gain,
+          recovery && recoverySavings(recovery, input, last.net),
+          recovery && last.headroom >= 0 && forwardSavings(recovery, threshold, last.net)];
+      };
+      const earlier = economics(prior);
+      if (economics(cfg).some((value, i) => value !== earlier[i])) this.lastCliffHeadroom.delete(threshold);
     }
   }
 
@@ -646,20 +656,24 @@ export class PolicyController {
       const tryCliff = (net: number, cost: number) => {
         if (net <= 0) return false;
         const recovery = boundaries && this.cfg.recovery;
-        const discount = recovery ? recoverySavings(recovery, latestTokens, net) : 0;
+        let discount = recovery ? recoverySavings(recovery, latestTokens, net) : 0;
         for (const { threshold, gain } of candidates) {
           const headroom = threshold - latestTokens;
           if (threshold >= this.cfg.usableWindow || gain <= 0 || headroom > brakingMargin) continue;
           const last = this.lastCliffHeadroom.get(threshold);
-          if (last && headroom > last.headroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90))) continue;
+          if (last && headroom > last.headroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90))) {
+            // An upcoming boundary cannot claim a cooled recovery a second time.
+            if (headroom < 0) discount = Math.min(0, discount);
+            continue;
+          }
           // Ahead of an increase we also avoid paying the new price for net
           // tokens of growth. Behind it only the actual recovery area counts.
           const saved = Math.max(0, Math.min(net, threshold - (latestTokens - net)));
           const benefit = recovery
-            ? ((discount + (headroom >= 0 ? net * gain : 0)) / Math.max(1, gMean)) * latestTokens
+            ? ((discount + (headroom >= 0 ? forwardSavings(recovery, threshold, net) : 0)) / Math.max(1, gMean)) * latestTokens
             : (saved / Math.max(1, gMean)) * (latestTokens * gain);
           if (saved > 0 && benefit >= cost) {
-            this.lastCliffHeadroom.set(threshold, { headroom, gain, net, recovery: discount });
+            this.lastCliffHeadroom.set(threshold, { headroom, net });
             if (boundaries) pricingBoundary = threshold;
             return true;
           }
