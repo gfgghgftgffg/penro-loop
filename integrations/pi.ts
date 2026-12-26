@@ -152,6 +152,27 @@ function previousSession(path: string) {
     closeSync(fd);
   }
 }
+// Pi finishes a tool batch before starting another assistant message. An older
+// call can lack a result after an interruption or a fork inside the batch.
+// Trim only pairing edges on fresh records, never the host content or live batch.
+function reconcileToolCalls(records: Message[], receipts: Readonly<Record<string, string>>) {
+  const results = new Set<string>();
+  let hasLaterAssistant = false;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
+    if (record.resultFor) results.add(record.resultFor);
+    if (record.role !== 'assistant') continue;
+    if (record.calls?.length) {
+      record.calls = record.calls.filter((id) => {
+        // Match each result once, even when a later turn reused a call ID.
+        const paired = results.delete(id);
+        return paired || !hasLaterAssistant || Object.hasOwn(receipts, id);
+      });
+    }
+    hasLaterAssistant = true;
+  }
+}
+
 function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
   const ids = identities(ctx);
   const prefix: AgentMessage[] = [],
@@ -181,6 +202,7 @@ function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
     if (original.role === 'compactionSummary') record.replacement = core.replacementFor(id);
     records.push(record);
   }
+  reconcileToolCalls(records, receipts);
   const nodes = core.sync(records);
   return [
     ...prefix,
