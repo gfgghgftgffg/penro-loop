@@ -22,28 +22,51 @@ export class TieredCost implements ModelCost {
     this.tiers = tiers;
     this.enableLatest = enableLatest;
   }
+
+  enabled(preset: Preset) {
+    return preset === 'experimental' || (preset === 'latest' && this.enableLatest);
+  }
 }
 
 export type TierSchedule = { cost: TieredCost; threshold?: number; writeMultiplier?: number };
+export type Recovery = { cost: TieredCost; index: number; unit: number };
 
-/** Normalize each adjacent price difference in the same units as the active costs. */
+/** Integrate the signed discount over [input - net, input]. An intervening
+ * surcharge counts against recovery; a short discount only earns its width. */
+export function recoverySavings({ cost, index, unit }: Recovery, input: number, net: number) {
+  const { tiers } = cost;
+  const current = (tiers[index - 1] ?? cost).cacheRead;
+  const start = Math.max(0, input - net);
+  let savings = 0;
+  for (let i = index - 1; i >= 0 && tiers[i].inputTokensAbove > start; i--) {
+    const lower = tiers[i - 1] ?? cost;
+    const width = tiers[i].inputTokensAbove - Math.max(start, tiers[i - 1]?.inputTokensAbove ?? 0);
+    savings += width * ((current - lower.cacheRead) / unit);
+  }
+  return savings;
+}
+
 export function tierPricing(schedule: TierSchedule, preset: Preset, input: number) {
   const { cost, threshold, writeMultiplier } = schedule;
-  if (preset === 'paper-v1' || (preset === 'latest' && !cost.enableLatest)) return;
+  if (!cost.enabled(preset)) return;
   const tiers = cost.tiers;
-  let index = 0;
-  while (index < tiers.length && input > tiers[index].inputTokensAbove) index++;
+  let index = 0, end = tiers.length;
+  while (index < end) {
+    const mid = Math.floor((index + end) / 2);
+    if (input > tiers[mid].inputTokensAbove) index = mid + 1;
+    else end = mid;
+  }
   const current = tiers[index - 1] ?? cost;
   const rates: PriceRates = [current.input, current.cacheRead, current.output];
+  // Keep the measured rates intact. In the free-read limit, take one unit of
+  // relative floating-point precision, not a fixed dollar floor. Scale costs
+  // and discounts together so even very small positive rates retain their ratios.
+  const scale = Math.max(current.input, current.output, current.cacheWrite ?? 0) ||
+    tiers.find(t => t.cacheRead > 0)?.cacheRead || 1;
+  const unit = current.cacheRead || scale * Number.EPSILON || Number.MIN_VALUE;
+  const accountingRates: PriceRates = [current.input / unit, 1, current.output / unit];
   const boundaries: PriceBoundary[] = [];
-  function consider(i: number, at = tiers[i]?.inputTokensAbove) {
-    const upper = tiers[i];
-    if (!upper || !at) return;
-    const lower = tiers[i - 1] ?? cost;
-    // Above: (H-L)/H = 1-L/H. Below: (H-L)/L = H/L-1.
-    const gain = (upper.cacheRead - lower.cacheRead) / Math.max(1e-9, current.cacheRead);
-    if (Number.isFinite(gain) && gain > 0) boundaries.push({ threshold: at, gain });
-  }
+  let recovery: Recovery | undefined;
   if (threshold !== undefined) {
     // An override moves the advisory, not the host's billing boundary.
     // Tiers are sorted, so an equal distance favors the lower threshold.
@@ -52,13 +75,28 @@ export function tierPricing(schedule: TierSchedule, preset: Preset, input: numbe
       if (Math.abs(tiers[i].inputTokensAbove - threshold) < Math.abs(tiers[nearest].inputTokensAbove - threshold))
         nearest = i;
     }
-    consider(nearest, threshold);
+    const gain = (tiers[nearest].cacheRead - (tiers[nearest - 1] ?? cost).cacheRead) / unit;
+    if (gain > 0) boundaries.push({ threshold, gain });
   } else {
-    consider(index - 1); // return to the cheaper tier
-    consider(index);     // avoid the upcoming increase
+    // The nearest cheaper and dearer levels identify notices, not the amount
+    // saved. A pool may span many more levels, including equal prices or dips.
+    recovery = { cost, index, unit };
+    for (let i = index - 1; i >= 0; i--) {
+      const gain = (current.cacheRead - (tiers[i - 1] ?? cost).cacheRead) / unit;
+      if (gain > 0 && tiers[i].inputTokensAbove > 0) {
+        boundaries.push({ threshold: tiers[i].inputTokensAbove, gain });
+        break;
+      }
+    }
+    for (let i = index; i < tiers.length; i++) {
+      const gain = (tiers[i].cacheRead - current.cacheRead) / unit;
+      if (gain > 0 && tiers[i].inputTokensAbove > 0) {
+        boundaries.push({ threshold: tiers[i].inputTokensAbove, gain });
+        break;
+      }
+    }
   }
-  function writeRate() {
-    return writeMultiplier ?? (current.cacheWrite && current.input > 0 ? current.cacheWrite / current.input : 1);
-  }
-  return { rates, cacheWriteMultiplier: writeRate(), boundaries, cliff: undefined };
+  const cacheWriteMultiplier = writeMultiplier ?? (current.cacheWrite === undefined ? 1 :
+    current.cacheWrite === 0 ? 0 : current.input > 0 ? current.cacheWrite / current.input : 1);
+  return { rates, accountingRates, cacheWriteMultiplier, boundaries, recovery, cliff: undefined };
 }

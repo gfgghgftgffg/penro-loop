@@ -109,12 +109,13 @@ export class UnifiedExpectedValueEngine {
     const tier = u.tierSchedule && tierPricing(u.tierSchedule, this.preset, this.latest ?? 0);
     return tier ?? {
       cliff: u.pricingCliffTokens,
+      accountingRates: undefined,
       rates: resolvePriceRates(this.model, u.priceRates),
       cacheWriteMultiplier: u.cacheWriteMultiplier ?? 1,
     };
   }
   private policyConfig() {
-    return { ...this.settings, usableWindow: this.options.window, ...this.pricing() };
+    return { ...this.settings, model: this.model, usableWindow: this.options.window, ...this.pricing() };
   }
   updateModel(model: string | undefined, settings: Pick<EngineOptions, 'window' | 'unified'>) {
     this.model = model;
@@ -322,10 +323,10 @@ export class UnifiedExpectedValueEngine {
 
   getBashIngressThresholdTokens(qPrior?: number) {
     const policy = this.ensurePolicy();
-    const { rates, cacheWriteMultiplier } = this.pricing();
+    const { rates, accountingRates, cacheWriteMultiplier } = this.pricing();
     const carry = policy.getCarrySteps();
     return computeBashIngressThreshold(
-      rates,
+      accountingRates ?? rates,
       cacheWriteMultiplier,
       this.latest ?? 0,
       carry,
@@ -335,9 +336,9 @@ export class UnifiedExpectedValueEngine {
   }
   shouldOffloadBashIngress(totalTokens: number, actualPreviewTokens: number, contentPreviewTokens?: number) {
     const policy = this.ensurePolicy();
-    const { rates, cacheWriteMultiplier } = this.pricing();
+    const { rates, accountingRates, cacheWriteMultiplier } = this.pricing();
     return shouldOffloadMeasuredIngress(
-      rates,
+      accountingRates ?? rates,
       cacheWriteMultiplier,
       this.latest ?? 0,
       policy.getCarrySteps(),
@@ -418,9 +419,10 @@ export class UnifiedExpectedValueEngine {
     );
     const foldOnly = decision.foldOnlyAuthorized;
     if (!decision.shouldNotify) return;
+    const cliff = decision.pricingBoundary ?? this.options.unified.pricingCliffTokens;
     const headroom =
-      decision.pricingBoundary !== undefined && decision.mode === 'cliff'
-        ? decision.pricingBoundary - this.latest
+      cliff !== undefined && decision.mode === 'cliff'
+        ? cliff - this.latest
         : this.options.window - this.latest;
     const noticeDecision = {
       urgent: decision.urgent || decision.mode === 'cliff',

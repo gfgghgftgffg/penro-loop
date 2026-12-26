@@ -107,9 +107,13 @@ export class PenroLoop {
   }
   /** Refresh host pricing and capacity without resetting the session's observations. */
   updateModel(change: Pick<HostOptions, 'model' | 'cost' | 'usableWindow'>) {
-    // A direct model switch may not supply a replacement price card.
-    if (this.options.cost instanceof TieredCost && 'model' in change && change.model !== this.options.model && !('cost' in change))
-      change = { ...change, cost: undefined };
+    // Discard provider tiers on a direct switch. If the preset was just changed
+    // before Pi could refresh, preserve the same scalar card as an untiered host.
+    const cost = this.options.cost;
+    if (cost instanceof TieredCost && 'model' in change && change.model !== this.options.model && !('cost' in change)) {
+      const { input, cacheRead, cacheWrite, output } = cost;
+      change = { ...change, cost: cost.enabled(this.preset) ? undefined : { input, cacheRead, cacheWrite, output } };
+    }
     const next = { ...this.options, ...change };
     const settings = modelSettings(next);
     this.engine.updateModel(next.model, settings);
