@@ -317,7 +317,8 @@ test('Pi pairs tools on the projected branch without dropping live siblings', as
   const retry = messages.slice(fork);
   assert.deepEqual(sync(), [...original, ...retry]);
   const partial = core.view().find(n => n.messages?.[0].calls?.includes('a'))!;
-  assert.deepEqual(partial.messages![0].calls, ['a']);
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.messages![0].calls, ['a', 'b']);
   assert.deepEqual(partial.messages!.map(m => m.resultFor), [undefined, 'a']);
 
   // Revisiting the original branch restores the full pair without cached exclusions.
