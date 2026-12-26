@@ -25,6 +25,7 @@ export type PolicyConfig = PolicyOptions & {
   usableWindow: number;
   cliff?: number;
   cliffMultiplier?: number;
+  boundaries?: readonly import('./tier-pricing.ts').PriceBoundary[];
   rates: PriceRates;
   cacheWriteMultiplier?: number;
   readHardCapTokens?: number;
@@ -54,6 +55,7 @@ export type ContextInventory = {
 
 export type PolicyDecision = {
   shouldNotify: boolean;
+  pricingBoundary?: number;
   mode: 'none' | 'done' | 'active' | 'fold' | 'cliff' | 'urgent';
   urgent: boolean;
   piggybackFold: boolean;
@@ -248,7 +250,7 @@ export class PolicyController {
   private rentMixed = 0;
   private justCompacted = false;
   private lastUrgentHeadroom?: number;
-  private lastCliffHeadroom?: number;
+  private readonly lastCliffHeadroom = new Map<number, number>();
   private activeSplitUnlocked = false;
   private foldAuthorized = false;
   private foldOnlyLatch = false;
@@ -269,7 +271,11 @@ export class PolicyController {
     if (settings.preset !== this.settings.preset) throw Error('Create a new controller to switch presets');
     this.settings = settings;
     if (cfg.usableWindow !== this.cfg.usableWindow) this.lastUrgentHeadroom = undefined;
-    if (cfg.cliff !== this.cfg.cliff) this.lastCliffHeadroom = undefined;
+    if (cfg.cliff !== this.cfg.cliff) this.lastCliffHeadroom.clear();
+    for (const threshold of this.lastCliffHeadroom.keys()) {
+      if (threshold !== cfg.cliff && !cfg.boundaries?.some(b => b.threshold === threshold))
+        this.lastCliffHeadroom.delete(threshold);
+    }
     this.cfg = cfg;
   }
 
@@ -299,7 +305,7 @@ export class PolicyController {
     this.rentActive = 0;
     this.activeSplitUnlocked = false;
     this.emergencyTailStartId = undefined;
-    this.lastCliffHeadroom = undefined;
+    this.lastCliffHeadroom.clear();
   }
 
   onReuseObserved(distanceSteps: number, isArchiveMiss = false) {
@@ -332,7 +338,7 @@ export class PolicyController {
       }
     }
     this.lastUrgentHeadroom = undefined;
-    this.lastCliffHeadroom = undefined;
+    this.lastCliffHeadroom.clear();
   }
 
   decide(nodes: readonly PolicyNode[], latestTokens: number): PolicyDecision {
@@ -498,17 +504,7 @@ export class PolicyController {
           this.lastUrgentHeadroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90)) ||
         hardHeadroom <= gMax + POLICY_PRIORS.USER_TURN_PADDING);
 
-    const cliff = this.cfg.cliff;
-    const cliffMult = this.cfg.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT;
-    const cliffHeadroom = cliff !== undefined ? cliff - latestTokens : Infinity;
-    const cliffEligible =
-      cliff !== undefined &&
-      cliff < this.cfg.usableWindow &&
-      cliffMult > 1 &&
-      cliffHeadroom <= brakingMargin &&
-      (this.lastCliffHeadroom === undefined ||
-        cliffHeadroom <=
-          this.lastCliffHeadroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90)));
+    let pricingBoundary: number | undefined;
 
     let mode: PolicyDecision['mode'] = 'none';
     let selected: PolicyNode[] = [];
@@ -613,12 +609,25 @@ export class PolicyController {
       if (mode !== 'none') this.lastUrgentHeadroom = hardHeadroom;
     }
 
-    if (mode === 'none' && cliffEligible && cliff !== undefined) {
-      const cliffDeltaPerTurn = latestTokens * (cliffMult - 1);
+    if (mode === 'none' && (this.cfg.boundaries?.length || this.cfg.cliff !== undefined)) {
+      // Scalar SPI cliffs retain their original base-rate accounting (including paper-v1).
+      const candidates = this.cfg.boundaries ?? [{
+        threshold: this.cfg.cliff!, gain: (this.cfg.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT) - 1,
+      }];
       const tryCliff = (net: number, cost: number) => {
         if (net <= 0) return false;
-        const subCliffSaved = Math.max(0, Math.min(net, cliff - (latestTokens - net)));
-        return subCliffSaved > 0 && (subCliffSaved / Math.max(1, gMean)) * cliffDeltaPerTurn >= cost;
+        for (const { threshold, gain } of candidates) {
+          const headroom = threshold - latestTokens;
+          if (threshold >= this.cfg.usableWindow || gain <= 0 || headroom > brakingMargin) continue;
+          const last = this.lastCliffHeadroom.get(threshold);
+          if (last !== undefined && headroom > last - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90))) continue;
+          const saved = Math.min(net, headroom + net);
+          if (saved > 0 && (saved / Math.max(1, gMean)) * (latestTokens * gain) >= cost) {
+            pricingBoundary = threshold;
+            return true;
+          }
+        }
+        return false;
       };
       if (tryCliff(netDone, lambda * cFixDone)) {
         mode = 'cliff';
@@ -638,7 +647,7 @@ export class PolicyController {
         this.foldAuthorized = true;
         this.rentSummary = this.rentMixed = 0;
       }
-      if (mode !== 'none') this.lastCliffHeadroom = cliffHeadroom;
+      if (pricingBoundary !== undefined) this.lastCliffHeadroom.set(pricingBoundary, pricingBoundary - latestTokens);
     }
 
     if (mode === 'none') {
@@ -719,6 +728,7 @@ export class PolicyController {
 
     const decision: PolicyDecision = {
       shouldNotify,
+      ...(pricingBoundary !== undefined ? { pricingBoundary } : {}),
       mode: shouldNotify ? mode : 'none',
       urgent: shouldNotify && hardUrgent,
       piggybackFold: shouldNotify && piggybackFold,

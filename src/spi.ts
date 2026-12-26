@@ -10,6 +10,7 @@ import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
+import { TieredCost } from './tier-pricing.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
@@ -46,13 +47,14 @@ export function sessionDirectory(agentDir: string, session: string, storageRoot?
   return resolve(agentDir, storageRoot ?? '.penro', session);
 }
 
-function modelSettings(options: HostOptions & { pricingCliffMultiplier?: number }) {
+function modelSettings(options: HostOptions) {
   const window = options.usableWindow ?? 112000;
   if (!Number.isSafeInteger(window) || window <= 0) throw Error('Invalid usable window');
   const rates = resolvePriceRates(options.model, options.priceRates, options.cost);
-  const { pricingCliffMultiplier } = options;
-  const pricingCliffTokens = options.pricingCliffTokens ??
-    (pricingCliffMultiplier === undefined ? resolvePricingCliff(options.model) : undefined);
+  const pricingCliffTokens = options.pricingCliffTokens ?? resolvePricingCliff(options.model);
+  const tierSchedule = options.cost instanceof TieredCost && !options.priceRates
+    ? { cost: options.cost, threshold: options.pricingCliffTokens, writeMultiplier: options.cacheWriteMultiplier }
+    : undefined;
   const cacheWriteMultiplier =
     options.cacheWriteMultiplier ??
     (options.cost?.cacheWrite && options.cost.input > 0 ? options.cost.cacheWrite / options.cost.input : 1);
@@ -63,7 +65,7 @@ function modelSettings(options: HostOptions & { pricingCliffMultiplier?: number 
       (!Number.isSafeInteger(pricingCliffTokens) || pricingCliffTokens <= 0))
   )
     throw Error('Invalid pricing configuration');
-  return { window, unified: { priceRates: rates, pricingCliffTokens, pricingCliffMultiplier, cacheWriteMultiplier } };
+  return { window, unified: { priceRates: rates, pricingCliffTokens, tierSchedule, cacheWriteMultiplier } };
 }
 
 export class PenroLoop {
@@ -105,6 +107,9 @@ export class PenroLoop {
   }
   /** Refresh host pricing and capacity without resetting the session's observations. */
   updateModel(change: Pick<HostOptions, 'model' | 'cost' | 'usableWindow'>) {
+    // A direct model switch may not supply a replacement price card.
+    if (this.options.cost instanceof TieredCost && 'model' in change && change.model !== this.options.model && !('cost' in change))
+      change = { ...change, cost: undefined };
     const next = { ...this.options, ...change };
     const settings = modelSettings(next);
     this.engine.updateModel(next.model, settings);

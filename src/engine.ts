@@ -3,6 +3,7 @@ import { policySettings, type PresetInput } from './presets.ts';
 import type { Node } from './messages.ts';
 import type { EngineOptions, CompactionCommitEvent, SafetyValveState } from './policy-types.ts';
 import { resolveDefaultLambda, resolvePriceRates } from './policy-types.ts';
+import { tierPricing } from './tier-pricing.ts';
 import { estimateNodeTokens } from './measure.ts';
 import { isReceiptContent } from './context-map.ts';
 import { buildNaturalContextMap, renderContextNotice } from './context-map.ts';
@@ -103,15 +104,17 @@ export class UnifiedExpectedValueEngine {
     for (const node of this.nodesProvider?.() ?? [])
       if (node.complete && node.id.startsWith('r')) this.seenNodeIds.add(node.id);
   }
-  private policyConfig() {
-    return {
-      ...this.settings,
-      usableWindow: this.options.window,
-      cliff: this.options.unified.pricingCliffTokens,
-      cliffMultiplier: this.options.unified.pricingCliffMultiplier,
-      rates: resolvePriceRates(this.model, this.options.unified.priceRates),
-      cacheWriteMultiplier: this.options.unified.cacheWriteMultiplier ?? 1,
+  private pricing() {
+    const u = this.options.unified;
+    const tier = u.tierSchedule && tierPricing(u.tierSchedule, this.preset, this.latest ?? 0);
+    return tier ?? {
+      cliff: u.pricingCliffTokens,
+      rates: resolvePriceRates(this.model, u.priceRates),
+      cacheWriteMultiplier: u.cacheWriteMultiplier ?? 1,
     };
+  }
+  private policyConfig() {
+    return { ...this.settings, usableWindow: this.options.window, ...this.pricing() };
   }
   updateModel(model: string | undefined, settings: Pick<EngineOptions, 'window' | 'unified'>) {
     this.model = model;
@@ -245,6 +248,7 @@ export class UnifiedExpectedValueEngine {
     if (!Number.isFinite(n) || n < 0) return;
     this.baseline ??= n;
     this.latest = n;
+    if (this.options.unified.tierSchedule) this.policy?.updateConfig(this.policyConfig());
     if (request !== undefined) this.request = request;
   }
   compacted(event?: number | CompactionCommitEvent) {
@@ -318,11 +322,11 @@ export class UnifiedExpectedValueEngine {
 
   getBashIngressThresholdTokens(qPrior?: number) {
     const policy = this.ensurePolicy();
-    const rates = resolvePriceRates(this.model, this.options.unified.priceRates);
+    const { rates, cacheWriteMultiplier } = this.pricing();
     const carry = policy.getCarrySteps();
     return computeBashIngressThreshold(
       rates,
-      this.options.unified.cacheWriteMultiplier ?? 1,
+      cacheWriteMultiplier,
       this.latest ?? 0,
       carry,
       POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS,
@@ -331,9 +335,10 @@ export class UnifiedExpectedValueEngine {
   }
   shouldOffloadBashIngress(totalTokens: number, actualPreviewTokens: number, contentPreviewTokens?: number) {
     const policy = this.ensurePolicy();
+    const { rates, cacheWriteMultiplier } = this.pricing();
     return shouldOffloadMeasuredIngress(
-      resolvePriceRates(this.model, this.options.unified.priceRates),
-      this.options.unified.cacheWriteMultiplier ?? 1,
+      rates,
+      cacheWriteMultiplier,
       this.latest ?? 0,
       policy.getCarrySteps(),
       totalTokens,
@@ -414,8 +419,8 @@ export class UnifiedExpectedValueEngine {
     const foldOnly = decision.foldOnlyAuthorized;
     if (!decision.shouldNotify) return;
     const headroom =
-      this.options.unified.pricingCliffTokens !== undefined && decision.mode === 'cliff'
-        ? this.options.unified.pricingCliffTokens - this.latest
+      decision.pricingBoundary !== undefined && decision.mode === 'cliff'
+        ? decision.pricingBoundary - this.latest
         : this.options.window - this.latest;
     const noticeDecision = {
       urgent: decision.urgent || decision.mode === 'cliff',

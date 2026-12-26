@@ -58,12 +58,15 @@ returns to the original layout. The menu uses Starline when available or Pi's na
 On `experimental`, Penro reads Pi's `model.cost.tiers` (including `models.json` overrides).
 The last measured request input, including cache reads and writes, estimates the next request's tier.
 The highest strictly exceeded `inputTokensAbove` applies to the whole request. A fresh session starts
-at base rates. A rise in the cache-read price supplies the controller's pricing cliff; after the last
-increase it can still recommend a fold back below that threshold. This does not change Pi billing.
+at base rates. The controller checks both returning below the current tier and avoiding the next
+increase. Savings are expressed in units of the active cache-read price. Equal cache-read prices
+(including zero) do not create a cliff. This does not change Pi billing.
 
 Custom Pi entry points can pass `useModelCostTiers: true` to `createPiExtension` on `latest`, or
 `false` to opt out. Explicit `priceRates` bypass tier selection. Explicit `pricingCliffTokens` and
-`cacheWriteMultiplier` take precedence. The frozen `paper-v1` preset ignores tiers.
+`cacheWriteMultiplier` take precedence. A manual cliff uses the nearest tier's cache-read price
+jump (lower threshold on ties) without changing the rates selected for the request. The frozen
+`paper-v1` preset ignores tiers.
 
 ## Use with DeepSeek Harness (`dsh`)
 
